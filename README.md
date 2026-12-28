@@ -19,17 +19,9 @@ Sparas tills de ändras.
 
 - **Highlight:** visar i gult var kortet landar när man drar det. Av, endast kort eller hela kolumnen.
 - **Automatiska tips:** visar ett tips när inget drag har gjorts på 10, 20 eller 30 sekunder. Kan stängas av.
-- **Varning före nya kort:** frågar först om det finns drag kvar eller tomma kolumner.
-
-| Tangent | Gör |
-| --- | --- |
-| Ctrl+Z | Ångra |
-| T | Tips |
-| D | Dela ut |
-| N | Nytt spel |
-| F1 | Hjälp |
-| F11 | Helskärm |
-- **Musens känslighet:** låg, mellan eller hög. Låg är datorns egen inställning. Gäller bara i spelet.
+- **Varning före nya kort:** finns det drag kvar visas det i rött på högen, och man klickar en gång till för att dela ut.
+- **Musens känslighet:** låg är datorns egen inställning, mellan ger 15 % och hög 30 % längre rörelse. Gäller bara i spelet.
+- **Fäst musen vid kort:** musen går från kort till kort i en kolumn, och en blå ram visar vilka kort som följer med.
 - **Högen med nya kort:** uppe eller nere till höger.
 
 ## Lägga in statistik från ett tidigare spel

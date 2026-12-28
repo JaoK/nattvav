@@ -11,8 +11,8 @@
 using namespace Gdiplus;
 using std::string; using std::wstring; using std::vector;
 
-enum { C_NEW = 1, C_RESTART, C_UNDO, C_HINT, C_STATS, C_HELP, C_CLOSE, C_DEAL, C_S1, C_S2, C_S4, C_SET, C_DEALYES, C_T0, C_T1, C_T2, C_T3, C_T4, C_O0, C_O1, C_O2, C_O3, C_L0, C_L1, C_L2, C_IMPORT };
-enum { O_NONE, O_NEW, O_STATS, O_HELP, O_WIN, O_SET, O_DEAL, O_IMPORT };
+enum { C_NEW = 1, C_RESTART, C_UNDO, C_HINT, C_STATS, C_HELP, C_CLOSE, C_DEAL, C_S1, C_S2, C_S4, C_SET, C_T0, C_T1, C_T2, C_T3, C_T4, C_T5, C_O0, C_O1, C_O2, C_O3, C_L0, C_L1, C_L2, C_IMPORT };
+enum { O_NONE, O_NEW, O_STATS, O_HELP, O_WIN, O_SET, O_IMPORT };
 struct Btn { RectF r; wstring t; int cmd; bool on, primary; };
 
 static HWND W; static int CW = 1, CH = 1; static float UI = 1; // UI = skala för text och knappar
@@ -25,6 +25,7 @@ static ULONGLONG clockFrom; static bool active = true, newBest = false;
 
 static float cw, ch, gap, left_, top_, railX, barH, botH;
 static float fx[104], fy[104], tx[104], ty[104]; static ULONGLONG t0[104]; static int dur[104];
+static int snapC = -1, snapI, snapY; static float snapAcc; static bool mouseIn;
 static bool dragging = false, dragMoved; static int dCol, dIdx; static POINT dStart, mouse; static float dox, doy;
 
 static Bitmap *face[4][13], *backB, *bgB, *frameB;
@@ -33,12 +34,12 @@ static const Color SUIT[4] = { Color(255, 36, 42, 78), Color(255, 196, 44, 58), 
 static const wchar_t* RANK[13] = { L"E", L"2", L"3", L"4", L"5", L"6", L"7", L"8", L"9", L"10", L"Kn", L"D", L"K" };
 
 // Inställningar, sparas i en egen fil och gäller tills de ändras
-enum { S_HIGHLIGHT, S_AUTOTIP, S_WARN, S_MOUSE, S_PILE };
-static int opt[5] = { 2, 30, 1, 0, 0 }; // highlight: 0 av, 1 endast kort, 2 kolumn. tips: sekunder, 0 av. varning: 0/1. mus: 0 låg, 1 mellan, 2 hög. nya kort: 0 uppe, 1 nere
+enum { S_HIGHLIGHT, S_AUTOTIP, S_WARN, S_MOUSE, S_PILE, S_SNAP };
+static int opt[6] = { 2, 30, 1, 0, 0, 0 }; // highlight: 0 av, 1 endast kort, 2 kolumn. tips: sekunder, 0 av. varning: 0/1. mus: 0 låg, 1 mellan, 2 hög. nya kort: 0 uppe, 1 nere. fäst: 0/1
 static int dropOpen = -1; // vilken inställnings lista som är utfälld
 static vector<Btn> dropList;
 static ULONGLONG idleFrom; // senaste drag, för automatiska tips
-static bool warnMoves, warnEmpty;
+static ULONGLONG armedEnd; // så länge väntar högen på ett andra klick, när det finns drag kvar
 
 // Utökad statistik i egen fil: siffror inlagda från ett tidigare spel, och summor för avslutade spel här
 struct OldStats { uint32_t played, won, bestScore, avgScore, bestMs, avgMs, suites; };
@@ -111,7 +112,7 @@ static bool readPaste() {
 }
 static void saveOpts() {
     static const char* H[3] = { "av", "kort", "kolumn" };
-    string t = string("highlight=") + H[opt[S_HIGHLIGHT]] + "\r\nautotips=" + (opt[S_AUTOTIP] ? std::to_string(opt[S_AUTOTIP]) : "av") + "\r\nvarning=" + (opt[S_WARN] ? "1" : "0") + "\r\nmus=" + (opt[S_MOUSE] == 2 ? "hog" : opt[S_MOUSE] ? "mellan" : "lag") + "\r\nnyakort=" + (opt[S_PILE] ? "nere" : "uppe") + "\r\n";
+    string t = string("highlight=") + H[opt[S_HIGHLIGHT]] + "\r\nautotips=" + (opt[S_AUTOTIP] ? std::to_string(opt[S_AUTOTIP]) : "av") + "\r\nvarning=" + (opt[S_WARN] ? "1" : "0") + "\r\nmus=" + (opt[S_MOUSE] == 2 ? "hog" : opt[S_MOUSE] ? "mellan" : "lag") + "\r\nnyakort=" + (opt[S_PILE] ? "nere" : "uppe") + "\r\nfast=" + (opt[S_SNAP] ? "1" : "0") + "\r\n";
     HANDLE h = CreateFileW(savePath(true, L"installningar.txt").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr); DWORD w;
     if (h == INVALID_HANDLE_VALUE) return;
     WriteFile(h, t.data(), (DWORD)t.size(), &w, nullptr); CloseHandle(h);
@@ -127,6 +128,7 @@ static void loadOpts() {
     if (val("varning") == "0") opt[S_WARN] = 0;
     v = val("mus"); if (v == "mellan") opt[S_MOUSE] = 1; else if (v == "hog") opt[S_MOUSE] = 2;
     if (val("nyakort") == "nere") opt[S_PILE] = 1;
+    if (val("fast") == "1") opt[S_SNAP] = 1;
 }
 
 // ---------- grafik ----------
@@ -272,7 +274,7 @@ static RectF stockRect() { return RectF(railX, opt[S_PILE] ? std::floor(floorY()
 static RectF doneRect(int i) { float h = botH * .78f, w = h * .82f; return RectF(CW / 2.f - 4 * w - 3.5f * w * .28f + i * w * 1.28f, floorY() + (botH - h) / 2, w, h); }
 static RectF doneBox() { return RectF(0, floorY(), (float)CW, botH); }
 static void place(bool snap, bool deal = false) {
-    const State& s = G.cur; bool in[104] = {};
+    const State& s = G.cur; bool in[104] = {}; armedEnd = 0; snapC = -1;
     float avail = floorY() - top_ - gap - ch;
     for (int c = 0; c < 10; c++) {
         int down = 0, open = 0; for (int i = 0; i + 1 < s.n[c]; i++) (s.up[s.col[c][i]] ? open : down)++;
@@ -302,7 +304,7 @@ static wstring fmtTime(uint32_t ms) { wchar_t b[32]; uint32_t s = ms / 1000; if 
 static wstring num(uint64_t n) { wstring s = std::to_wstring(n); for (int i = (int)s.size() - 3; i > 0; i -= 3) s.insert(i, 1, L'\u00A0'); return s; }
 
 static RectF panel() {
-    float w = 520, h = overlay == O_NEW ? 330 : overlay == O_WIN ? 270 : overlay == O_STATS ? 500 : overlay == O_DEAL || overlay == O_IMPORT ? 270 : overlay == O_SET ? 520 : 440;
+    float w = 520, h = overlay == O_NEW ? 330 : overlay == O_WIN ? 270 : overlay == O_STATS ? 500 : overlay == O_IMPORT ? 270 : overlay == O_SET ? 545 : 440;
     float k = std::min(UI * 1.45f, std::min(CW / (w + 20), CH / (h + 20)));
     w *= k; h *= k; return RectF(std::floor((CW - w) / 2), std::floor((CH - h) / 2), std::floor(w), std::floor(h));
 }
@@ -316,14 +318,13 @@ static void buildUi() {
     RectF p = panel(); float u = pk(); auto d = [&](const wchar_t* t, float bx, float by, float w, int c, bool pr) { dlg.push_back({ RectF(p.X + bx * u, p.Y + by * u, w * u, 40 * u), t, c, true, pr }); };
     if (overlay == O_NEW) { d(L"En färg", 32, 92, 150, C_S1, true); d(L"Två färger", 32, 144, 150, C_S2, true); d(L"Fyra färger", 32, 196, 150, C_S4, true); d(L"Avbryt", 368, 266, 120, C_CLOSE, false); if (G.cur.moves) d(L"Börja om samma spel", 32, 266, 200, C_RESTART, false); }
     else if (overlay == O_WIN) { d(L"Nytt spel", 32, 200, 150, C_NEW, true); d(L"Statistik", 194, 200, 120, C_STATS, false); }
-    else if (overlay == O_DEAL) { d(L"Nej, vänta", 32, 200, 170, C_CLOSE, true); d(L"Ja, ta nya kort", 288, 200, 200, C_DEALYES, false); }
     else if (overlay == O_IMPORT) { d(L"Ja, lägg in", 32, 200, 170, C_IMPORT, true); d(L"Avbryt", 368, 200, 120, C_STATS, false); }
     else { if (overlay == O_STATS) { const wchar_t* n[] = { L"En färg", L"Två färger", L"Fyra färger" }; for (int i = 0; i < 3; i++) d(n[i], 32 + i * 155, 74, 146, C_L0 + i, i == statLvl); }
         if (overlay == O_SET) {
-            static const vector<const wchar_t*> L[5] = { { L"Av", L"Endast kort", L"Kolumn" }, { L"Av", L"10 sekunder", L"20 sekunder", L"30 sekunder" }, { L"Av", L"På" }, { L"Låg", L"Mellan", L"Hög" }, { L"Uppe till höger", L"Nere till höger" } };
+            static const vector<const wchar_t*> L[6] = { { L"Av", L"Endast kort", L"Kolumn" }, { L"Av", L"10 sekunder", L"20 sekunder", L"30 sekunder" }, { L"Av", L"På" }, { L"Låg", L"Mellan (+15 %)", L"Hög (+30 %)" }, { L"Uppe till höger", L"Nere till höger" }, { L"Av", L"På" } };
             auto cur = [](int i) { return i == S_AUTOTIP ? opt[i] / 10 : opt[i]; };
-            for (int i = 0; i < 5; i++) d(L[i][cur(i)], 308, 84 + i * 72.f, 180, C_T0 + i, i == S_WARN && opt[i]);
-            if (dropOpen >= 0) for (int i = 0; i < (int)L[dropOpen].size(); i++) dropList.push_back({ RectF(p.X + 308 * u, p.Y + (84 + dropOpen * 72 + 44 + i * 42) * u, 180 * u, 40 * u), L[dropOpen][i], C_O0 + i, true, i == cur(dropOpen) });
+            for (int i = 0; i < 6; i++) d(L[i][cur(i)], 308, 80 + i * 66.f, 180, C_T0 + i, (i == S_WARN || i == S_SNAP) && opt[i]);
+            if (dropOpen >= 0) for (int i = 0; i < (int)L[dropOpen].size(); i++) dropList.push_back({ RectF(p.X + 308 * u, p.Y + (80 + dropOpen * 66 + 44 + i * 42) * u, 180 * u, 40 * u), L[dropOpen][i], C_O0 + i, true, i == cur(dropOpen) });
         }
         d(L"Stäng", 368, p.Height / u - 64, 120, C_CLOSE, true); if (overlay == O_HELP) d(L"Statistik", 32, p.Height / u - 64, 120, C_STATS, false); }
 }
@@ -352,12 +353,12 @@ static void changed(const State& before, bool deal) {
     if (G.cur.done < 8 && !G.cur.stockN && !anyMove(G.cur)) say(L"Inga drag kvar. Ångra eller börja om.");
     buildUi(); save();
 }
-static void deal(bool sure = false) {
+static void deal() {
     if (G.flags & 2) return;
-    if (opt[S_WARN] && !sure && G.cur.stockN) { // samma bedömning av möjliga drag som Tips
-        warnMoves = !hints(G.cur).empty(); warnEmpty = false; for (int c = 0; c < 10; c++) if (!G.cur.n[c]) warnEmpty = true;
-        if (warnMoves || warnEmpty) { openOv(O_DEAL); return; }
+    if (opt[S_WARN] && G.cur.stockN && now() >= armedEnd && !hints(G.cur).empty()) { // samma bedömning som Tips
+        armedEnd = now() + 15000; idleFrom = now(); dirty(); return;
     }
+    armedEnd = 0;
     State b = G.cur;
     if (doDeal(G.cur)) changed(b, true);
     else say(L"Högen är slut. Det finns inga fler nya kort.");
@@ -387,9 +388,8 @@ static void command(int c) {
     case C_L0: case C_L1: case C_L2: statLvl = c - C_L0; buildUi(); dirty(); break;
     case C_IMPORT: X.old[pasteLvl] = paste; statLvl = pasteLvl; saveStats(); openOv(O_STATS); break;
     case C_SET: openOv(O_SET); break;
-    case C_DEALYES: openOv(O_NONE); deal(true); break;
     case C_T0: case C_T1: case C_T3: case C_T4: dropOpen = c - C_T0; buildUi(); dirty(); break;
-    case C_T2: opt[S_WARN] = !opt[S_WARN]; saveOpts(); buildUi(); dirty(); break;
+    case C_T2: case C_T5: opt[c - C_T0] = !opt[c - C_T0]; saveOpts(); buildUi(); dirty(); break;
     case C_O0: case C_O1: case C_O2: case C_O3: if (dropOpen < 0) break;
         opt[dropOpen] = dropOpen == S_AUTOTIP ? (c - C_O0) * 10 : c - C_O0; dropOpen = -1; saveOpts(); buildUi(); place(true); break;
     case C_S1: case C_S2: case C_S4: { LARGE_INTEGER q; QueryPerformanceCounter(&q); uint64_t x = q.QuadPart ^ ((uint64_t)now() << 20) ^ GetCurrentProcessId(); startGame(rnd(x), c == C_S1 ? 1 : c == C_S2 ? 2 : 4); break; }
@@ -483,15 +483,10 @@ static void drawOverlay(Graphics& g) {
           L"Spelet sparas av sig självt när du stänger det.", 32, 74, 456, 290, 17, CREAM, 0, StringAlignmentNear, StringAlignmentNear);
     } else if (overlay == O_SET) {
         T(L"Inställningar", 32, 26, 456, 40, 27, CREAM, FontStyleBold);
-        const wchar_t* n[] = { L"Highlight", L"Automatiska tips", L"Varning före nya kort", L"Musens känslighet", L"Högen med nya kort" };
-        const wchar_t* e[] = { L"Visar i gult var kortet landar när du drar det.",
-            L"Visar ett tips när inget drag har gjorts på en stund.", L"Frågar först om det finns drag kvar eller tomma kolumner.",
-            L"Låg är datorns vanliga inställning. Gäller bara i spelet.", L"Var på skärmen högen ligger." };
-        for (int i = 0; i < 5; i++) { float y = 74.f + i * 72; T(n[i], 32, y, 268, 26, 18, CREAM, FontStyleBold); T(e[i], 32, y + 25, 266, 46, 14.5f, CREAM, 0, StringAlignmentNear, StringAlignmentNear); }
-    } else if (overlay == O_DEAL) {
-        T(warnMoves ? L"Det finns drag kvar" : L"Det finns en tom kolumn", 32, 28, 456, 44, 27, GOLD, FontStyleBold);
-        T(warnMoves ? (warnEmpty ? L"Du kan fortfarande flytta kort, och det finns en tom kolumn. Vill du ta nya kort ändå?" : L"Du kan fortfarande flytta kort. Vill du ta nya kort ändå?")
-            : L"Du kan flytta ett kort dit först. Vill du ta nya kort ändå?", 32, 84, 456, 90, 19, CREAM, 0, StringAlignmentNear, StringAlignmentNear);
+        const wchar_t* n[] = { L"Highlight", L"Automatiska tips", L"Varning före nya kort", L"Musens känslighet", L"Högen med nya kort", L"Fäst musen vid kort" };
+        const wchar_t* e[] = { L"Visar i gult var kortet landar.", L"Tips när inget drag görs på en stund.", L"Säger till om det finns drag kvar.",
+            L"Hur långt musen rör sig i spelet.", L"Var på skärmen högen ligger.", L"Musen går från kort till kort i en kolumn." };
+        for (int i = 0; i < 6; i++) { float y = 74.f + i * 66; T(n[i], 32, y, 268, 26, 18, CREAM, FontStyleBold); T(e[i], 32, y + 25, 266, 46, 14.5f, CREAM, 0, StringAlignmentNear, StringAlignmentNear); }
     } else {
         T(L"Grattis, du vann!", 32, 28, 456, 44, 31, GOLD, FontStyleBold);
         T(std::to_wstring(G.cur.moves) + L" drag på " + fmtTime(G.elapsedMs), 32, 86, 456, 34, 21, CREAM);
@@ -517,17 +512,17 @@ static void paint(HDC dc) {
     if (over >= 0 && opt[S_HIGHLIGHT] == 2) { RectF z(colX(over) - gap * .5f, top_ - gap * .5f, cw + gap, floorY() - top_ - gap * .2f);
         fillRR(g, z, cw * .16f, ok ? Color(120, 232, 171, 66) : Color(60, 171, 176, 201)); lineRR(g, z, cw * .16f, ok ? GOLD : Color(255, 140, 145, 172), std::max(2.f, cw * (ok ? .04f : .02f))); }
     // hög
-    RectF q = stockRect(); int deals = s.stockN / 10;
+    RectF q = stockRect(); int deals = s.stockN / 10; bool arm = deals && now() < armedEnd; const Color RED(255, 190, 24, 40);
     if (deals) {
         for (int i = 0; i < deals; i++) g.DrawImage(backB, (INT)q.X, (INT)(q.Y + (deals - 1 - i) * ch * .035f), (INT)cw, (INT)ch);
-        RectF tag(q.X + cw * .05f, q.Y + ch * .27f, cw * .9f, ch * .46f); fillRR(g, tag, cw * .14f, CREAM); lineRR(g, tag, cw * .14f, GOLD, std::max(2.f, cw * .03f));
-        text(g, L"Dela ut", RectF(tag.X, tag.Y + tag.Height * .08f, tag.Width, tag.Height * .42f), cw * .2f, INK, FontStyleBold, StringAlignmentCenter);
-        text(g, L"nya kort", RectF(tag.X, tag.Y + tag.Height * .48f, tag.Width, tag.Height * .42f), cw * .2f, INK, FontStyleBold, StringAlignmentCenter);
+        RectF tag(q.X + cw * (arm ? .01f : .05f), q.Y + ch * .27f, cw * (arm ? .98f : .9f), ch * .46f); fillRR(g, tag, cw * .14f, CREAM); lineRR(g, tag, cw * .14f, arm ? RED : GOLD, std::max(2.f, cw * .03f));
+        text(g, arm ? L"Möjligt" : L"Dela ut", RectF(tag.X, tag.Y + tag.Height * .08f, tag.Width, tag.Height * .42f), cw * (arm ? .175f : .2f), arm ? RED : INK, FontStyleBold, StringAlignmentCenter);
+        text(g, arm ? L"drag finns" : L"nya kort", RectF(tag.X, tag.Y + tag.Height * .48f, tag.Width, tag.Height * .42f), cw * (arm ? .165f : .2f), arm ? RED : INK, FontStyleBold, StringAlignmentCenter);
     } else { // tydligt avstängd
         fillRR(g, q, cw * .13f, Color(255, 24, 26, 42)); Pen x(Color(255, 150, 80, 88), cw * .07f); x.SetStartCap(LineCapRound); x.SetEndCap(LineCapRound);
         float cx = q.X + cw / 2, cy = q.Y + ch / 2, a = cw * .26f; g.DrawLine(&x, cx - a, cy - a, cx + a, cy + a); g.DrawLine(&x, cx + a, cy - a, cx - a, cy + a);
     }
-    text(g, deals ? (deals == 1 ? L"1 gång kvar" : std::to_wstring(deals) + L" gånger kvar") : L"Högen är slut", RectF(q.X - gap, q.Y + ch * 1.17f, cw + 2 * gap, ch * .2f), cw * .16f, CREAM, FontStyleBold, StringAlignmentCenter);
+    text(g, arm ? L"Klicka igen\nför nya kort" : deals ? (deals == 1 ? L"1 gång kvar" : std::to_wstring(deals) + L" gånger kvar") : L"Högen är slut", RectF(q.X - gap, q.Y + ch * 1.17f, cw + 2 * gap, ch * (arm ? .33f : .2f)), cw * .16f, CREAM, FontStyleBold, StringAlignmentCenter);
     RectF db = doneBox(); SolidBrush fl(Color(255, 21, 23, 38)); g.FillRectangle(&fl, db); Pen fp(MUTED, std::max(2.f, 2 * UI)); g.DrawLine(&fp, 0.f, db.Y, (float)CW, db.Y);
     { float x0 = doneRect(0).X, x1 = doneRect(7).X + doneRect(7).Width, m = 18 * UI;
         text(g, L"Färdiga sviter", RectF(0, db.Y, x0 - m, botH), std::min(25 * UI, x0 * .1f), CREAM, FontStyleBold, StringAlignmentFar);
@@ -542,6 +537,8 @@ static void paint(HDC dc) {
     auto held = [&](int c, int i) { return dragging && c == dCol && i >= dIdx; };
     for (int pass = 0; pass < 2; pass++) for (int c = 0; c < 10; c++) for (int i = 0; i < s.n[c]; i++) { int id = s.col[c][i]; in[id] = true; if (held(c, i) || moving(id) != (pass == 1)) continue; float x, y; curPos(id, x, y); drawCard(g, id, x, y); }
     for (int r = 12; r >= 0; r--) for (int id = r; id < 104; id += 13) if (!in[id] && moving(id)) { float x, y; curPos(id, x, y); drawCard(g, id, x, y); }
+    if (opt[S_SNAP] && mouseIn && !dragging && !overlay && !(s.done == 8)) { int c, i; // visar vilka kort som följer med
+        if (hitCard(mouse, c, i) && canPick(s, c, i)) { float w = std::max(3.f, cw * .045f), a = ty[s.col[c][i]]; lineRR(g, RectF(colX(c), a, cw, ty[s.col[c][s.n[c] - 1]] - a + ch), cw * .13f, Color(255, 64, 150, 240), w); } }
     if (now() < hintEnd) { if (hintDeal) outline(g, q); else { const Move& m = hintNow; int a = s.col[m.from][m.idx], z = s.col[m.from][s.n[m.from] - 1];
         outline(g, RectF(tx[a], ty[a], cw, ty[z] - ty[a] + ch)); outline(g, RectF(colX(m.to), s.n[m.to] ? ty[s.col[m.to][s.n[m.to] - 1]] : top_, cw, ch)); } }
     if (ok) { RectF z(colX(over), s.n[over] ? ty[s.col[over][s.n[over] - 1]] : top_, cw, ch);
@@ -555,13 +552,39 @@ static void paint(HDC dc) {
 // Musens känslighet: förlänger rörelsen bara inne i spelet, datorns inställning rörs inte
 static bool mouseKnown; static POINT mouseLast; static float restX, restY;
 static void boostMouse(HWND h) {
-    static const float K[3] = { 0, .25f, .5f };
+    static const float K[3] = { 0, .15f, .3f };
     POINT p; if (!GetCursorPos(&p)) return;
     if ((GetMessageExtraInfo() & 0xFFFFFF00) == 0xFF515700) { mouseKnown = false; return; } // pekskärm och penna
     if (!mouseKnown) { TRACKMOUSEEVENT t = { sizeof t, TME_LEAVE, h, 0 }; TrackMouseEvent(&t); mouseKnown = true; mouseLast = p; restX = restY = 0; return; }
     float x = (p.x - mouseLast.x) * K[opt[S_MOUSE]] + restX, y = (p.y - mouseLast.y) * K[opt[S_MOUSE]] + restY; int ix = (int)x, iy = (int)y; restX = x - ix; restY = y - iy;
     if (ix || iy) { SetCursorPos(p.x + ix, p.y + iy); GetCursorPos(&p); }
     mouseLast = p;
+}
+// Fäster musen vid mitten av varje korts synliga remsa. Små rörelser i höjdled hålls kvar,
+// en tydlig rörelse går vidare till nästa kort. I sidled rör sig musen fritt.
+static float snapMid(int c, int i) { const uint8_t* k = G.cur.col[c]; float y = ty[k[i]]; return y + (i + 1 < G.cur.n[c] ? ty[k[i + 1]] - y : ch * .3f) / 2; }
+static void snapMouse(HWND h, POINT& p) {
+    if ((GetMessageExtraInfo() & 0xFFFFFF00) == 0xFF515700) { snapC = -1; return; }
+    int c = -1; for (int k = 0; k < 10; k++) if (p.x >= colX(k) && p.x < colX(k) + cw) c = k;
+    if (c < 0 || !G.cur.n[c]) { snapC = -1; return; }
+    int n = G.cur.n[c]; auto open = [&](int i) { return i >= 0 && i < n && G.cur.up[G.cur.col[c][i]]; };
+    float y = (float)p.y;
+    if (c != snapC) {
+        snapC = -1;
+        for (int i = 0; i < n; i++) if (open(i)) { float a = ty[G.cur.col[c][i]], m = snapMid(c, i); if (y >= a && y < m * 2 - a) { snapC = c; snapI = i; snapAcc = y - m; } }
+        if (snapC < 0) return;
+    } else snapAcc += y - snapY;
+    for (;;) {
+        int d = snapAcc > 0 ? 1 : -1; bool more = open(snapI + d);
+        float step = more ? std::fabs(snapMid(c, snapI + d) - snapMid(c, snapI)) : 2 * (snapMid(c, snapI) - ty[G.cur.col[c][snapI]]);
+        if (std::fabs(snapAcc) <= step * .6f) break;
+        if (!more) { y = snapMid(c, snapI) + snapAcc; snapC = -1; break; } // ut ur raden av kort, musen är fri igen
+        snapI += d; snapAcc -= d * step;
+    }
+    if (snapC >= 0) y = snapMid(c, snapI);
+    POINT q = { p.x, (LONG)std::lround(y) };
+    if (q.y != p.y) { ClientToScreen(h, &q); SetCursorPos(q.x, q.y); GetCursorPos(&q); mouseLast = q; ScreenToClient(h, &q); p = q; }
+    snapY = p.y;
 }
 static void fullscreen() {
     static WINDOWPLACEMENT wp = { sizeof wp }; LONG st = GetWindowLongW(W, GWL_STYLE);
@@ -580,7 +603,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_TIMER: {
         if (opt[S_AUTOTIP] && active && !overlay && !dragging && !(G.flags & 2) && now() - idleFrom >= (ULONGLONG)opt[S_AUTOTIP] * 1000) {
             hintList.clear(); hint(); if (!hintList.empty()) say(L"Tips: flytta kortet mellan de gula ramarna."); } static ULONGLONG lastEnd; static uint32_t sec; bool a = false; for (int i = 0; i < 104 && !a; i++) a = moving(i);
-        static bool was; ULONGLONG e = std::max(hintEnd, toastEnd); bool exp = lastEnd && now() >= std::min(hintEnd > now() ? hintEnd : lastEnd, lastEnd); lastEnd = e > now() ? e : 0;
+        static bool was; ULONGLONG e = std::max(hintEnd, toastEnd); static bool wasArmed; bool ar = now() < armedEnd; if (ar != wasArmed) { wasArmed = ar; dirty(); } bool exp = lastEnd && now() >= std::min(hintEnd > now() ? hintEnd : lastEnd, lastEnd); lastEnd = e > now() ? e : 0;
         static bool hOn; bool hn = now() < hintEnd;
         if (a || was || exp || hOn != hn || elapsed() / 1000 != sec) { sec = elapsed() / 1000; dirty(); } was = a; hOn = hn; return 0; }
     case WM_LBUTTONDOWN: mouseDown(p); return 0;
@@ -589,8 +612,12 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_LBUTTONUP: mouseUp(p); return 0;
     case WM_CAPTURECHANGED: if ((HWND)l != h) { cancelDrag(); pressed = 0; dirty(); } return 0;
-    case WM_MOUSELEAVE: mouseKnown = false; return 0;
+    case WM_MOUSELEAVE: mouseKnown = mouseIn = false; snapC = -1; dirty(); return 0;
     case WM_MOUSEMOVE: { if (opt[S_MOUSE] && active) { boostMouse(h); GetCursorPos(&p); ScreenToClient(h, &p); }
+        if (!mouseIn) { TRACKMOUSEEVENT t = { sizeof t, TME_LEAVE, h, 0 }; TrackMouseEvent(&t); mouseIn = true; }
+        if (opt[S_SNAP] && active && !dragging && !pressed && !overlay && !(G.flags & 2)) {
+            snapMouse(h, p); static int was = -1; int c, i, id = hitCard(p, c, i) ? c * 200 + i : -1; if (id != was) { was = id; dirty(); }
+        } else snapC = -1;
         mouse = p; if (dragging) { if (std::abs(p.x - dStart.x) + std::abs(p.y - dStart.y) > 4 * UI) dragMoved = true; if (dragMoved) dirty(); return 0; }
         int b = hitBtn(p); if (b != hover) { hover = b; dirty(); } return 0; }
     case WM_ACTIVATE: active = LOWORD(w) != WA_INACTIVE; idleFrom = now(); if (active) clockRun(); else clockStop(); return 0;
