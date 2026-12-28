@@ -2,6 +2,8 @@
 
 En spindelpatiens för Windows med eget utseende. En, två eller fyra färger, obegränsat ångra, tips, statistik och automatisk sparning.
 
+Gjord för att vara lätt att se och använda: spelet öppnas maximerat, har stora knappar och kort, och korten flyttas med ett enda klick.
+
 ## Spela
 
 Ladda ned `Nattvav.exe` och dubbelklicka. Ingen installation behövs (64-bitars Windows 10 eller 11).
@@ -15,7 +17,7 @@ Sparat spel och statistik ligger i `%APPDATA%\Nattvav`.
 | T | Tips |
 | D | Dela ut |
 | N | Nytt spel |
-| F1 | Regler |
+| F1 | Hjälp |
 | F11 | Helskärm |
 
 ## Bygga
