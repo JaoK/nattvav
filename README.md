@@ -30,6 +30,21 @@ Alla är på från början och sparas tills de ändras.
 | F1 | Hjälp |
 | F11 | Helskärm |
 
+## Lägga in statistik från ett tidigare spel
+
+Kopiera en text som den här med egna siffror, öppna Hjälp och sedan Statistik, tryck Ctrl+V och svara ja. Nya spel räknas vidare ovanpå. Klistrar man in igen ersätts de inlagda siffrorna.
+
+```text
+Nivå: 1 färg
+Spelade spel: 100
+Vunna spel: 60
+Poängrekord: 1000
+Genomsnittlig poäng: 500
+Rekordtid: 9:30
+Genomsnittlig tid: 14:00
+Totalt antal högar: 550
+```
+
 ## Bygga
 
 Kräver mingw-w64 (Ubuntu: `apt install g++-mingw-w64-x86-64`).

@@ -11,8 +11,8 @@
 using namespace Gdiplus;
 using std::string; using std::wstring; using std::vector;
 
-enum { C_NEW = 1, C_RESTART, C_UNDO, C_HINT, C_STATS, C_HELP, C_CLOSE, C_DEAL, C_S1, C_S2, C_S4, C_SET, C_DEALYES, C_T0, C_T1, C_T2, C_O0, C_O1, C_O2, C_O3 };
-enum { O_NONE, O_NEW, O_STATS, O_HELP, O_WIN, O_SET, O_DEAL };
+enum { C_NEW = 1, C_RESTART, C_UNDO, C_HINT, C_STATS, C_HELP, C_CLOSE, C_DEAL, C_S1, C_S2, C_S4, C_SET, C_DEALYES, C_T0, C_T1, C_T2, C_O0, C_O1, C_O2, C_O3, C_L0, C_L1, C_L2, C_IMPORT };
+enum { O_NONE, O_NEW, O_STATS, O_HELP, O_WIN, O_SET, O_DEAL, O_IMPORT };
 struct Btn { RectF r; wstring t; int cmd; bool on, primary; };
 
 static HWND W; static int CW = 1, CH = 1; static float UI = 1; // UI = skala för text och knappar
@@ -39,6 +39,12 @@ static int dropOpen = -1; // vilken inställnings lista som är utfälld
 static vector<Btn> dropList;
 static ULONGLONG idleFrom; // senaste drag, för automatiska tips
 static bool warnMoves, warnEmpty;
+
+// Utökad statistik i egen fil: siffror inlagda från ett tidigare spel, och summor för avslutade spel här
+struct OldStats { uint32_t played, won, bestScore, avgScore, bestMs, avgMs, suites; };
+struct SumStats { uint32_t games, suites; uint64_t ms; };
+static struct { uint32_t magic, pad; OldStats old[3]; SumStats sum[3]; } X = { 0x3258564E, 0, {}, {} };
+static OldStats paste; static int pasteLvl, statLvl;
 
 static ULONGLONG now() { return GetTickCount64(); }
 static void dirty() { InvalidateRect(W, nullptr, FALSE); }
@@ -69,6 +75,40 @@ static bool load() {
     G = d; return true;
 }
 
+static void saveStats() {
+    wstring p = savePath(true, L"statistik.dat"), t = p + L".tmp"; DWORD w = 0;
+    HANDLE h = CreateFileW(t.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    BOOL ok = WriteFile(h, &X, sizeof X, &w, nullptr); CloseHandle(h);
+    if (ok && w == sizeof X) MoveFileExW(t.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+static void loadStats() {
+    HANDLE h = CreateFileW(savePath(false, L"statistik.dat").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    auto d = X; DWORD n = 0; BOOL ok = ReadFile(h, &d, sizeof d, &n, nullptr); CloseHandle(h);
+    if (ok && n == sizeof d && d.magic == X.magic) X = d;
+}
+static void gameEnded() { SumStats& a = X.sum[sIdx()]; a.games++; a.suites += G.cur.done; a.ms += elapsed(); saveStats(); }
+// Läser statistik från ett tidigare spel ur urklipp, en uppgift per rad: "Spelade spel: 120"
+static bool readPaste() {
+    if (!OpenClipboard(W)) return false;
+    wstring t; if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) if (const wchar_t* p = (const wchar_t*)GlobalLock(h)) { t.assign(p, std::min<size_t>(wcslen(p), 4000)); GlobalUnlock(h); }
+    CloseClipboard(); paste = {}; pasteLvl = -1;
+    for (size_t a = 0; a < t.size();) {
+        size_t e = t.find(L'\n', a); if (e == wstring::npos) e = t.size();
+        wstring l = t.substr(a, e - a); a = e + 1; size_t c = l.find(L':'); if (c == wstring::npos) continue;
+        wstring k = l.substr(0, c); uint64_t n = 0, part = 0; bool colon = false;
+        for (size_t i = c + 1; i < l.size(); i++) { if (l[i] >= L'0' && l[i] <= L'9') part = std::min<uint64_t>(part * 10 + (l[i] - L'0'), 1000000000); else if (l[i] == L':') { n = (n + part) * 60; part = 0; colon = true; } }
+        n = std::min<uint64_t>(n + part, 1000000000); uint32_t v = (uint32_t)n, ms = colon && n < 1000000 ? v * 1000 : 0;
+        auto has = [&](const wchar_t* w) { return k.find(w) != wstring::npos; };
+        if (has(L"Niv")) pasteLvl = n == 1 ? 0 : n == 2 ? 1 : n == 4 ? 2 : -1;
+        else if (has(L"Spelade")) paste.played = v; else if (has(L"Vunna")) paste.won = v;
+        else if (has(L"ngrekord")) paste.bestScore = v; else if (has(L"nittlig po")) paste.avgScore = v;
+        else if (has(L"Rekordtid")) paste.bestMs = ms; else if (has(L"nittlig tid")) paste.avgMs = ms;
+        else if (has(L"Totalt")) paste.suites = v;
+    }
+    return pasteLvl >= 0 && paste.played && paste.won <= paste.played;
+}
 static void saveOpts() {
     static const char* H[3] = { "av", "kort", "kolumn" };
     string t = string("highlight=") + H[opt[S_HIGHLIGHT]] + "\r\nautotips=" + (opt[S_AUTOTIP] ? std::to_string(opt[S_AUTOTIP]) : "av") + "\r\nvarning=" + (opt[S_WARN] ? "1" : "0") + "\r\n";
@@ -211,8 +251,10 @@ static void layout() {
 }
 static wstring fmtTime(uint32_t ms) { wchar_t b[32]; uint32_t s = ms / 1000; if (s >= 3600) swprintf(b, 32, L"%u:%02u:%02u", s / 3600, s / 60 % 60, s % 60); else swprintf(b, 32, L"%u:%02u", s / 60, s % 60); return b; }
 
+static wstring num(uint64_t n) { wstring s = std::to_wstring(n); for (int i = (int)s.size() - 3; i > 0; i -= 3) s.insert(i, 1, L'\u00A0'); return s; }
+
 static RectF panel() {
-    float w = 520, h = overlay == O_NEW ? 330 : overlay == O_WIN ? 270 : overlay == O_STATS ? 330 : overlay == O_DEAL ? 270 : overlay == O_SET ? 430 : 440;
+    float w = 520, h = overlay == O_NEW ? 330 : overlay == O_WIN ? 270 : overlay == O_STATS ? 500 : overlay == O_DEAL || overlay == O_IMPORT ? 270 : overlay == O_SET ? 430 : 440;
     float k = std::min(UI * 1.45f, std::min(CW / (w + 20), CH / (h + 20)));
     w *= k; h *= k; return RectF(std::floor((CW - w) / 2), std::floor((CH - h) / 2), std::floor(w), std::floor(h));
 }
@@ -227,18 +269,21 @@ static void buildUi() {
     if (overlay == O_NEW) { d(L"En färg", 32, 92, 150, C_S1, true); d(L"Två färger", 32, 144, 150, C_S2, true); d(L"Fyra färger", 32, 196, 150, C_S4, true); d(L"Avbryt", 368, 266, 120, C_CLOSE, false); if (G.cur.moves) d(L"Börja om samma spel", 32, 266, 200, C_RESTART, false); }
     else if (overlay == O_WIN) { d(L"Nytt spel", 32, 200, 150, C_NEW, true); d(L"Statistik", 194, 200, 120, C_STATS, false); }
     else if (overlay == O_DEAL) { d(L"Nej, vänta", 32, 200, 170, C_CLOSE, true); d(L"Ja, ta nya kort", 288, 200, 200, C_DEALYES, false); }
-    else { if (overlay == O_SET) {
+    else if (overlay == O_IMPORT) { d(L"Ja, lägg in", 32, 200, 170, C_IMPORT, true); d(L"Avbryt", 368, 200, 120, C_STATS, false); }
+    else { if (overlay == O_STATS) { const wchar_t* n[] = { L"En färg", L"Två färger", L"Fyra färger" }; for (int i = 0; i < 3; i++) d(n[i], 32 + i * 155, 74, 146, C_L0 + i, i == statLvl); }
+        if (overlay == O_SET) {
             static const wchar_t* H[] = { L"Av", L"Endast kort", L"Kolumn" }; static const wchar_t* A[] = { L"Av", L"10 sekunder", L"20 sekunder", L"30 sekunder" };
             d(H[opt[S_HIGHLIGHT]], 308, 92, 180, C_T0, false); d(A[opt[S_AUTOTIP] / 10], 308, 180, 180, C_T1, false); d(opt[S_WARN] ? L"På" : L"Av", 308, 268, 180, C_T2, opt[S_WARN]);
             if (dropOpen >= 0) for (int i = 0; i < (dropOpen ? 4 : 3); i++) dropList.push_back({ RectF(p.X + 308 * u, p.Y + (92 + dropOpen * 88 + 44 + i * 42) * u, 180 * u, 40 * u), dropOpen ? A[i] : H[i], C_O0 + i, true, i == (dropOpen ? opt[S_AUTOTIP] / 10 : opt[S_HIGHLIGHT]) });
         }
         d(L"Stäng", 368, p.Height / u - 64, 120, C_CLOSE, true); if (overlay == O_HELP) d(L"Statistik", 32, p.Height / u - 64, 120, C_STATS, false); }
 }
-static void openOv(int o) { overlay = o; dropOpen = -1; idleFrom = now(); if (o) clockStop(); else clockRun(); hintEnd = 0; pressed = 0; buildUi(); dirty(); }
+static void openOv(int o) { if (o == O_STATS && overlay != O_IMPORT) statLvl = sIdx(); overlay = o; dropOpen = -1; idleFrom = now(); if (o) clockStop(); else clockRun(); hintEnd = 0; pressed = 0; buildUi(); dirty(); }
 static void say(const wstring& s) { toast = s; toastEnd = now() + 7000; dirty(); }
 
 // ---------- spelhändelser ----------
 static void startGame(uint32_t seed, int suits) {
+    if ((G.flags & 1) && !(G.flags & 2)) gameEnded();
     idleFrom = now(); G.seed = seed; newGame(G.start, seed, suits); G.cur = G.start; G.elapsedMs = 0; clockFrom = 0; G.flags = 0; hist.clear(); hintEnd = 0; hintList.clear(); toastEnd = 0;
     overlay = O_NONE; RectF q = stockRect();
     for (int id = 0; id < 104; id++) aim(id, q.X, q.Y, true);
@@ -250,7 +295,7 @@ static void changed(const State& before, bool deal) {
     if (!(G.flags & 1)) { G.flags |= 1; G.stats[sIdx()].played++; }
     clockRun(); place(false, deal);
     if (G.cur.done == 8) {
-        clockStop(); G.flags |= 2; Stats& t = G.stats[sIdx()]; t.won++; newBest = !t.bestMoves || (uint32_t)G.cur.moves < t.bestMoves;
+        clockStop(); gameEnded(); G.flags |= 2; Stats& t = G.stats[sIdx()]; t.won++; newBest = !t.bestMoves || (uint32_t)G.cur.moves < t.bestMoves;
         if (newBest) t.bestMoves = G.cur.moves;
         if (!t.bestMs || G.elapsedMs < t.bestMs) t.bestMs = std::max(1u, (unsigned)G.elapsedMs);
         overlay = O_WIN;
@@ -290,6 +335,8 @@ static void command(int c) {
     case C_STATS: openOv(O_STATS); break;
     case C_HELP: openOv(O_HELP); break;
     case C_CLOSE: openOv(O_NONE); break;
+    case C_L0: case C_L1: case C_L2: statLvl = c - C_L0; buildUi(); dirty(); break;
+    case C_IMPORT: X.old[pasteLvl] = paste; statLvl = pasteLvl; saveStats(); openOv(O_STATS); break;
     case C_SET: openOv(O_SET); break;
     case C_DEALYES: openOv(O_NONE); deal(true); break;
     case C_T0: case C_T1: dropOpen = c - C_T0; buildUi(); dirty(); break;
@@ -360,11 +407,24 @@ static void drawOverlay(Graphics& g) {
             T(t[i], 200 + ns * 27 + 8, 92 + i * 52, 288 - ns * 27, 40, 15, CREAM); }
     } else if (overlay == O_STATS) {
         T(L"Statistik", 32, 26, 456, 40, 27, CREAM, FontStyleBold);
-        const wchar_t* hd[] = { L"Spelade", L"Vunna", L"Minst drag", L"Bästa tid" }; for (int i = 0; i < 4; i++) T(hd[i], 130 + i * 90, 80, 88, 26, 14, CREAM, 0, StringAlignmentFar);
-        const wchar_t* nm[] = { L"En färg", L"Två färger", L"Fyra färger" };
-        for (int r = 0; r < 3; r++) { Stats& s = G.stats[r]; float y = 112.f + r * 42; Pen l(Color(255, 62, 67, 100), u); g.DrawLine(&l, p.X + 32 * u, p.Y + y * u, p.X + 488 * u, p.Y + y * u);
-            wstring v[] = { std::to_wstring(s.played), std::to_wstring(s.won), s.won ? std::to_wstring(s.bestMoves) : L"–", s.won ? fmtTime(s.bestMs) : L"–" };
-            T(nm[r], 32, y, 110, 42, 16, CREAM, FontStyleBold); for (int i = 0; i < 4; i++) T(v[i], 130 + i * 90, y, 88, 42, 16, CREAM, 0, StringAlignmentFar); }
+        const Stats& t = G.stats[statLvl]; const OldStats& o = X.old[statLvl]; const SumStats& a = X.sum[statLvl];
+        bool open = sIdx() == statLvl && (G.flags & 1) && !(G.flags & 2); // pågående spel är varken vunnet eller förlorat
+        uint64_t played = (uint64_t)t.played + o.played, won = (uint64_t)t.won + o.won, done = played - (open && played ? 1 : 0), lost = done > won ? done - won : 0;
+        uint32_t best = !o.bestMs ? t.bestMs : !t.bestMs ? o.bestMs : std::min(o.bestMs, t.bestMs);
+        uint64_t nt = a.games + (o.avgMs ? o.played : 0), ns = a.games + (o.suites ? o.played : 0), suites = (uint64_t)a.suites + o.suites;
+        wstring avgS = L"–"; if (ns) { uint64_t x = (suites * 10 + ns / 2) / ns; avgS = std::to_wstring(x / 10) + L"," + std::to_wstring(x % 10); }
+        vector<std::pair<wstring, wstring>> v = { { L"Spelade spel", num(played) }, { L"Vunna spel", num(won) }, { L"Förlorade spel", num(lost) },
+            { L"Andel vunna", won + lost ? num((won * 100 + (won + lost) / 2) / (won + lost)) + L" %" : L"–" },
+            { L"Bästa tid", best ? fmtTime(best) : L"–" }, { L"Tid per spel, i snitt", nt ? fmtTime((uint32_t)std::min<uint64_t>((a.ms + (uint64_t)o.avgMs * o.played + nt * 500) / nt, 0xFFFFFFFFu)) : L"–" },
+            { L"Färdiga sviter totalt", num(suites) }, { L"Färdiga sviter per spel, i snitt", avgS }, { L"Minst antal drag", t.bestMoves ? num(t.bestMoves) : L"–" } };
+        if (o.bestScore) v.push_back({ L"Poängrekord i gamla spelet", num(o.bestScore) });
+        if (o.avgScore) v.push_back({ L"Poäng i snitt i gamla spelet", num(o.avgScore) });
+        for (size_t i = 0; i < v.size(); i++) { float y = 124.f + i * 27; T(v[i].first, 32, y, 330, 27, 16, CREAM); T(v[i].second, 350, y, 138, 27, 17, CREAM, FontStyleBold, StringAlignmentFar);
+            if (i) { Pen l(Color(255, 62, 67, 100), u); g.DrawLine(&l, p.X + 32 * u, p.Y + y * u, p.X + 488 * u, p.Y + y * u); } }
+    } else if (overlay == O_IMPORT) {
+        const wchar_t* n[] = { L"En färg", L"Två färger", L"Fyra färger" };
+        T(L"Lägg in gammal statistik?", 32, 28, 456, 44, 27, GOLD, FontStyleBold);
+        T(wstring(n[pasteLvl]) + L": " + num(paste.played) + L" spelade och " + num(paste.won) + L" vunna spel. Nya spel räknas vidare ovanpå." + (X.old[pasteLvl].played ? L" Det ersätter siffrorna som lades in tidigare." : L""), 32, 84, 456, 100, 18, CREAM, 0, StringAlignmentNear, StringAlignmentNear);
     } else if (overlay == O_HELP) {
         T(L"Hjälp", 32, 26, 456, 40, 27, CREAM, FontStyleBold);
         T(L"Dra ett kort med musen och släpp det på ett kort som är ett steg högre. Får det inte ligga där åker det tillbaka.\n"
@@ -464,7 +524,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_ACTIVATE: active = LOWORD(w) != WA_INACTIVE; idleFrom = now(); if (active) clockRun(); else clockStop(); return 0;
     case WM_KEYDOWN: { bool c = GetKeyState(VK_CONTROL) < 0;
         if (w == VK_F11) fullscreen(); else if (w == VK_ESCAPE) { if (dropOpen >= 0) { dropOpen = -1; buildUi(); dirty(); } else if (overlay) command(C_CLOSE); }
-        else if (c && w == 'Z') command(C_UNDO); else if (!c && w == 'T') command(C_HINT); else if (!c && w == 'D') command(C_DEAL);
+        else if (c && w == 'Z') command(C_UNDO);
+        else if (c && w == 'V' && overlay == O_STATS) { if (readPaste()) openOv(O_IMPORT); } else if (!c && w == 'T') command(C_HINT); else if (!c && w == 'D') command(C_DEAL);
         else if ((w == 'N' && !c) || w == VK_F2) command(C_NEW); else if (w == VK_F1) command(C_HELP); return 0; }
     case WM_ENDSESSION: if (w) save(); return 0;
     case WM_DESTROY: save(); PostQuitMessage(0); return 0;
@@ -473,7 +534,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     GdiplusStartupInput si; ULONG_PTR tok; if (GdiplusStartup(&tok, &si, nullptr) != Ok) return 1;
-    loadOpts(); bool had = load(); if (!had) { memset(&G, 0, sizeof G); G.magic = SAVE_MAGIC; newGame(G.start, 1, 1); G.cur = G.start; G.seed = 1; }
+    loadOpts(); loadStats(); bool had = load(); if (!had) { memset(&G, 0, sizeof G); G.magic = SAVE_MAGIC; newGame(G.start, 1, 1); G.cur = G.start; G.seed = 1; }
     WNDCLASSEXW wc = {}; wc.cbSize = sizeof wc; wc.style = CS_DBLCLKS; wc.lpfnWndProc = proc; wc.hInstance = hi; wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.lpszClassName = L"Nattvav";
     wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1)); wc.hIconSm = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0); RegisterClassExW(&wc);
     RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0); float k = GetDpiForSystem() / 96.f; int aw = wa.right - wa.left, ah = wa.bottom - wa.top;
