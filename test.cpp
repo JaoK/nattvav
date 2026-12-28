@@ -23,8 +23,8 @@ int main(int argc, char** argv) {
     // full följd plockas bort och kortet under vänds
     s = blank(4); put(s, 0, 20); s.up[20] = 0; for (int r = 12; r > 0; r--) put(s, 0, r); put(s, 1, 0);
     CHECK(doMove(s, 1, 0, 0)); CHECK(s.done == 1 && s.n[0] == 1 && s.up[20]);
-    // ingen utdelning med tom kolumn
-    newGame(s, 3, 1); s.n[4] = 0; CHECK(!doDeal(s));
+    // utdelning är tillåten även med tom kolumn
+    newGame(s, 3, 1); s.n[4] = 0; CHECK(doDeal(s) && s.n[4] == 1 && s.stockN == 40);
 
     bool saved = false;
     for (int suits : {1, 2, 4}) {
@@ -37,7 +37,7 @@ int main(int argc, char** argv) {
                 bool ok = false; prev = s;
                 for (auto& m : hints(s)) { State t = s; CHECK(doMove(t, m.from, m.idx, m.to)); if (!seen.count(key(t))) { s = t; ok = true; break; } }
                 if (ok) continue;
-                for (int e = 0; e < 10 && s.stockN; e++) if (!s.n[e]) // fyll tomma kolumner före utdelning
+                for (int e = 0; e < 10 && s.stockN && seed % 2; e++) if (!s.n[e]) // fyll tomma kolumner före utdelning
                     for (int c = 0; c < 10; c++) if (s.n[c] > 1) { doMove(s, c, s.n[c] - 1, e); break; }
                 if (!doDeal(s)) break;
             }

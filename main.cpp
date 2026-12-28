@@ -227,7 +227,7 @@ static void changed(const State& before, bool deal) {
 static void deal() {
     if (G.flags & 2) return; State b = G.cur;
     if (doDeal(G.cur)) changed(b, true);
-    else say(G.cur.stockN ? L"Fyll alla tomma kolumner innan du delar ut." : L"Högen är slut.");
+    else say(L"Högen är slut.");
 }
 static void cancelDrag() {
     if (!dragging) return; dragging = false;
@@ -239,8 +239,7 @@ static void hint() {
     if (hintList.empty()) { hintList = hints(G.cur); hintPos = 0; }
     hintDeal = false;
     if (!hintList.empty()) { hintNow = hintList[hintPos++ % hintList.size()]; hintEnd = now() + 7000; }
-    else if (G.cur.stockN && !hasEmpty(G.cur)) { hintDeal = true; hintEnd = now() + 7000; say(L"Inget bra drag syns. Dela ut nya kort."); }
-    else if (G.cur.stockN) say(L"Fyll den tomma kolumnen och dela ut nya kort.");
+    else if (G.cur.stockN) { hintDeal = true; hintEnd = now() + 7000; say(L"Inget bra drag syns. Klicka på högen Nya kort."); }
     else say(anyMove(G.cur) ? L"Bara små omflyttningar kvar. Prova att ångra några drag." : L"Inga drag kvar. Ångra eller börja om.");
     dirty();
 }
@@ -274,19 +273,22 @@ static void mouseDown(POINT p) {
         dragging = true; dragMoved = false; dCol = c; dIdx = i; dStart = p; int id = G.cur.col[c][i]; dox = p.x - tx[id]; doy = p.y - ty[id];
         hintEnd = 0; SetCapture(W); dirty(); }
 }
+// Kolumnen som de dragna korten tydligt ligger på, om de får ligga där. Annars -1, och då åker de tillbaka.
+static int dropTarget() {
+    if (!dragging || !dragMoved) return -1;
+    float x = mouse.x - dox, y = mouse.y - doy;
+    for (int t = 0; t < 10; t++) if (std::fabs(colX(t) - x) <= cw * .4f) {
+        float last = G.cur.n[t] ? ty[G.cur.col[t][G.cur.n[t] - 1]] : top_;
+        return y > top_ - ch * .6f && y < last + ch * .9f && canMove(G.cur, dCol, dIdx, t) ? t : -1;
+    }
+    return -1;
+}
 static void mouseUp(POINT p) {
     mouse = p;
     if (pressed) { int c = pressed; pressed = 0; ReleaseCapture(); dirty(); if (hitBtn(p) == c) command(c); return; }
     if (!dragging) return;
-    int best = -1;
-    if (dragMoved) { float bo = cw * .15f, x = p.x - dox;
-        for (int t = 0; t < 10; t++) { float o = cw - std::fabs(colX(t) - x); if (o > bo && canMove(G.cur, dCol, dIdx, t)) { bo = o; best = t; } }
-    } else { int bs = -1; for (int t = 0; t < 10; t++) if (canMove(G.cur, dCol, dIdx, t)) { // klick: välj bästa plats
-            int sc = !G.cur.n[t] ? (dIdx ? 1 : 0) : suitOf(G.cur, G.cur.col[t][G.cur.n[t] - 1]) == suitOf(G.cur, G.cur.col[dCol][dIdx]) ? 100 + G.cur.n[t] - runStart(G.cur, t) : 10;
-            if (sc > bs) { bs = sc; best = t; } }
-        if (best < 0) say(L"Kortet kan inte flyttas någonstans just nu."); }
-    cancelDrag(); ReleaseCapture();
-    if (best >= 0) { State b = G.cur; if (doMove(G.cur, dCol, dIdx, best)) changed(b, false); }
+    int t = dropTarget(); cancelDrag(); ReleaseCapture();
+    if (t >= 0) { State b = G.cur; if (doMove(G.cur, dCol, dIdx, t)) changed(b, false); }
 }
 
 // ---------- ritning ----------
@@ -315,10 +317,10 @@ static void drawOverlay(Graphics& g) {
             T(nm[r], 32, y, 110, 42, 16, CREAM, FontStyleBold); for (int i = 0; i < 4; i++) T(v[i], 130 + i * 90, y, 88, 42, 16, CREAM, 0, StringAlignmentFar); }
     } else if (overlay == O_HELP) {
         T(L"Hjälp", 32, 26, 456, 40, 27, CREAM, FontStyleBold);
-        T(L"Klicka på ett kort så flyttas det till bästa plats. Du kan också dra det med musen.\n"
+        T(L"Dra ett kort med musen och släpp det på ett kort som är ett steg högre. En gul ram visar när det går. Annars åker kortet tillbaka.\n"
           L"Lägg korten i ordning från kung (K) ner till ess (E). En hel rad i samma färg försvinner. Få bort åtta rader så vinner du.\n"
           L"Kommer du inte vidare? Klicka på Tips. Blev det fel? Klicka på Ångra.\n"
-          L"Finns inga drag kvar klickar du på högen Nya kort uppe till höger. Alla kolumner måste ha minst ett kort.\n"
+          L"Finns inga drag kvar klickar du på högen Nya kort uppe till höger.\n"
           L"Spelet sparas av sig självt när du stänger det.", 32, 74, 456, 290, 17, CREAM, 0, StringAlignmentNear, StringAlignmentNear);
     } else {
         T(L"Grattis, du vann!", 32, 28, 456, 44, 31, GOLD, FontStyleBold);
@@ -348,6 +350,7 @@ static void paint(HDC dc) {
     for (int r = 12; r >= 0; r--) for (int id = r; id < 104; id += 13) if (!in[id] && moving(id)) { float x, y; curPos(id, x, y); drawCard(g, id, x, y); }
     if (now() < hintEnd) { if (hintDeal) outline(g, q); else { const Move& m = hintNow; int a = s.col[m.from][m.idx], z = s.col[m.from][s.n[m.from] - 1];
         outline(g, RectF(tx[a], ty[a], cw, ty[z] - ty[a] + ch)); outline(g, RectF(colX(m.to), s.n[m.to] ? ty[s.col[m.to][s.n[m.to] - 1]] : top_, cw, ch)); } }
+    int over = dropTarget(); if (over >= 0) outline(g, RectF(colX(over), s.n[over] ? ty[s.col[over][s.n[over] - 1]] : top_, cw, ch));
     if (dragging) { float dx = dragMoved ? mouse.x - dStart.x : 0, dy = dragMoved ? mouse.y - dStart.y : 0; for (int i = dIdx; i < s.n[dCol]; i++) { int id = s.col[dCol][i]; drawCard(g, id, tx[id] + dx, ty[id] + dy); } }
     if (now() < toastEnd && !overlay) { float w = std::min(900 * UI, CW - 20.f), h = 66 * UI; RectF r((CW - w) / 2, CH - h - 18 * UI, w, h); fillRR(g, r, 14 * UI, Color(255, 21, 23, 38)); lineRR(g, r, 14 * UI, GOLD, lw); text(g, toast, r, std::min(25 * UI, w * .029f), CREAM, 0, StringAlignmentCenter); }
     if (overlay) drawOverlay(g);
@@ -372,10 +375,12 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         static bool hOn; bool hn = now() < hintEnd;
         if (a || was || exp || hOn != hn || elapsed() / 1000 != sec) { sec = elapsed() / 1000; dirty(); } was = a; hOn = hn; return 0; }
     case WM_LBUTTONDOWN: mouseDown(p); return 0;
-    case WM_LBUTTONDBLCLK: return 0; // andra klicket i ett dubbelklick ska inte göra ett drag till
+    case WM_LBUTTONDBLCLK: // knappar och högen ska inte utlösas två gånger, men ett kort ska alltid gå att ta tag i
+        if (!hitBtn(p) && !stockRect().Contains((float)p.x, (float)p.y)) mouseDown(p);
+        return 0;
     case WM_LBUTTONUP: mouseUp(p); return 0;
     case WM_CAPTURECHANGED: if ((HWND)l != h) { cancelDrag(); pressed = 0; dirty(); } return 0;
-    case WM_MOUSEMOVE: { mouse = p; if (dragging) { if (std::abs(p.x - dStart.x) + std::abs(p.y - dStart.y) > 16 * UI) dragMoved = true; if (dragMoved) dirty(); return 0; }
+    case WM_MOUSEMOVE: { mouse = p; if (dragging) { if (std::abs(p.x - dStart.x) + std::abs(p.y - dStart.y) > 4 * UI) dragMoved = true; if (dragMoved) dirty(); return 0; }
         int b = hitBtn(p); if (b != hover) { hover = b; dirty(); } return 0; }
     case WM_ACTIVATE: active = LOWORD(w) != WA_INACTIVE; if (active) clockRun(); else clockStop(); return 0;
     case WM_KEYDOWN: { bool c = GetKeyState(VK_CONTROL) < 0;

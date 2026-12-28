@@ -69,9 +69,8 @@ inline bool doMove(State& s, int c, int i, int to) {
     reveal(s, c); collect(s, to);
     return true;
 }
-inline bool hasEmpty(const State& s) { for (int c = 0; c < 10; c++) if (!s.n[c]) return true; return false; }
 inline bool doDeal(State& s) {
-    if (!s.stockN || hasEmpty(s)) return false;
+    if (!s.stockN) return false;
     for (int c = 0; c < 10; c++) { int id = s.stock[--s.stockN]; s.up[id] = 1; s.col[c][s.n[c]++] = id; }
     s.moves++;
     for (int c = 0; c < 10; c++) collect(s, c);

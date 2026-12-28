@@ -2,7 +2,9 @@
 
 En spindelpatiens för Windows med eget utseende. En, två eller fyra färger, obegränsat ångra, tips, statistik och automatisk sparning.
 
-Gjord för att vara lätt att se och använda: spelet öppnas maximerat, har stora knappar och kort, och korten flyttas med ett enda klick.
+Gjord för att vara lätt att se och använda: spelet öppnas maximerat, har stora knappar och kort, och ett kort som släpps på fel ställe åker alltid tillbaka.
+
+Till skillnad från de klassiska reglerna får nya kort delas ut även när en kolumn är tom.
 
 ## Spela
 
