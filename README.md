@@ -21,7 +21,8 @@ Sparas tills de ändras.
 - **Automatiska tips:** visar ett tips när inget drag har gjorts på 10, 20 eller 30 sekunder. Kan stängas av.
 - **Varning före nya kort:** finns det drag kvar visas det i rött på högen, och man klickar en gång till för att dela ut.
 - **Musens känslighet:** låg är datorns egen inställning, mellan ger 15 % och hög 30 % längre rörelse. Gäller bara i spelet.
-- **Fäst musen vid kort:** musen går från kort till kort i en kolumn, och en blå ram visar vilka kort som följer med.
+- **Fäst musen vid kort:** musen går från kort till kort i en kolumn.
+- **Blå ram:** visar vilka kort som följer med när man tar tag där musen är.
 - **Högen med nya kort:** uppe eller nere till höger.
 
 ## Lägga in statistik från ett tidigare spel
