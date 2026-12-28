@@ -15,7 +15,7 @@ Sparat spel, statistik och inställningar ligger i `%APPDATA%\Nattvav`.
 
 ## Inställningar
 
-Alla är på från början och sparas tills de ändras.
+Sparas tills de ändras.
 
 - **Highlight:** visar i gult var kortet landar när man drar det. Av, endast kort eller hela kolumnen.
 - **Automatiska tips:** visar ett tips när inget drag har gjorts på 10, 20 eller 30 sekunder. Kan stängas av.
@@ -29,6 +29,8 @@ Alla är på från början och sparas tills de ändras.
 | N | Nytt spel |
 | F1 | Hjälp |
 | F11 | Helskärm |
+- **Musens känslighet:** låg, mellan eller hög. Låg är datorns egen inställning. Gäller bara i spelet.
+- **Högen med nya kort:** uppe eller nere till höger.
 
 ## Lägga in statistik från ett tidigare spel
 
