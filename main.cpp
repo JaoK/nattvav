@@ -1,0 +1,400 @@
+// Nattväv - en spindelpatiens för Windows. Win32 + GDI+, inga externa beroenden.
+#define NOMINMAX
+#include <windows.h>
+#include <windowsx.h>
+#include <shlobj.h>
+#include <gdiplus.h>
+#include <string>
+#include <cmath>
+#include <cstdio>
+#include "engine.h"
+using namespace Gdiplus;
+using std::wstring; using std::vector;
+
+enum { C_NEW = 1, C_RESTART, C_UNDO, C_HINT, C_STATS, C_HELP, C_CLOSE, C_DEAL, C_S1, C_S2, C_S4 };
+enum { O_NONE, O_NEW, O_STATS, O_HELP, O_WIN };
+struct Btn { RectF r; wstring t; int cmd; bool on, primary; };
+
+static HWND W; static int CW = 1, CH = 1; static float UI = 1; // UI = skala för text och knappar
+static SaveData G; static vector<State> hist;
+static int overlay = O_NONE, hover = 0, pressed = 0;
+static vector<Btn> bar, dlg;
+static wstring toast; static ULONGLONG toastEnd;
+static vector<Move> hintList; static size_t hintPos; static Move hintNow; static ULONGLONG hintEnd; static bool hintDeal;
+static ULONGLONG clockFrom; static bool active = true, newBest = false;
+
+static float cw, ch, gap, left_, top_, railX, barH;
+static float fx[104], fy[104], tx[104], ty[104]; static ULONGLONG t0[104]; static int dur[104];
+static bool dragging = false, dragMoved; static int dCol, dIdx; static POINT dStart, mouse; static float dox, doy;
+
+static Bitmap *face[4][13], *backB, *bgB, *frameB;
+static const Color INK(255, 30, 33, 52), CREAM(255, 247, 241, 227), GOLD(255, 232, 171, 66), MUTED(255, 171, 176, 201);
+static const Color SUIT[4] = { Color(255, 36, 42, 78), Color(255, 196, 44, 58), Color(255, 22, 116, 92), Color(255, 199, 98, 14) };
+static const wchar_t* RANK[13] = { L"E", L"2", L"3", L"4", L"5", L"6", L"7", L"8", L"9", L"10", L"Kn", L"D", L"K" };
+
+static ULONGLONG now() { return GetTickCount64(); }
+static void dirty() { InvalidateRect(W, nullptr, FALSE); }
+static uint32_t elapsed() { return G.elapsedMs + (clockFrom ? (uint32_t)(now() - clockFrom) : 0); }
+static void clockStop() { G.elapsedMs = elapsed(); clockFrom = 0; }
+static void clockRun() { if (!clockFrom && active && overlay == O_NONE && (G.flags & 1) && !(G.flags & 2)) clockFrom = now(); }
+static int sIdx() { return G.cur.suits == 4 ? 2 : G.cur.suits - 1; }
+
+// ---------- sparfil ----------
+static wstring savePath(bool make) {
+    wchar_t p[MAX_PATH]; if (FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, p))) return L"";
+    wstring d = wstring(p) + L"\\Nattvav"; if (make) CreateDirectoryW(d.c_str(), nullptr);
+    return d + L"\\spel.dat";
+}
+static void save() {
+    wstring p = savePath(true); if (p.empty()) return;
+    SaveData d = G; d.elapsedMs = elapsed(); wstring t = p + L".tmp"; DWORD w = 0;
+    HANDLE h = CreateFileW(t.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    BOOL ok = WriteFile(h, &d, sizeof d, &w, nullptr); CloseHandle(h);
+    if (ok && w == sizeof d) MoveFileExW(t.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+static bool load() {
+    HANDLE h = CreateFileW(savePath(false).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    SaveData d; DWORD r = 0; BOOL ok = ReadFile(h, &d, sizeof d, &r, nullptr); CloseHandle(h);
+    if (!ok || r != sizeof d || d.magic != SAVE_MAGIC || !valid(d.cur) || !valid(d.start) || d.cur.suits != d.start.suits) return false;
+    G = d; return true;
+}
+
+// ---------- grafik ----------
+static void roundRect(GraphicsPath& p, RectF r, float d) {
+    d = std::min(d, std::min(r.Width, r.Height));
+    p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.X + r.Width - d, r.Y, d, d, 270, 90);
+    p.AddArc(r.X + r.Width - d, r.Y + r.Height - d, d, d, 0, 90); p.AddArc(r.X, r.Y + r.Height - d, d, d, 90, 90);
+    p.CloseFigure();
+}
+static void fillRR(Graphics& g, RectF r, float d, Color c) { GraphicsPath p; roundRect(p, r, d); SolidBrush b(c); g.FillPath(&b, &p); }
+static void lineRR(Graphics& g, RectF r, float d, Color c, float w) { GraphicsPath p; roundRect(p, r, d); Pen n(c, w); g.DrawPath(&n, &p); }
+static void text(Graphics& g, const wstring& s, RectF r, float px, Color c, int style = FontStyleRegular,
+                 StringAlignment h = StringAlignmentNear, StringAlignment v = StringAlignmentCenter, const wchar_t* fam = L"Segoe UI") {
+    FontFamily ff(fam); FontFamily alt(L"Tahoma");
+    Font f(ff.IsAvailable() ? &ff : alt.IsAvailable() ? &alt : FontFamily::GenericSansSerif(), px, style, UnitPixel);
+    StringFormat sf(StringFormat::GenericTypographic()); sf.SetFormatFlags(StringFormatFlagsNoClip); sf.SetAlignment(h); sf.SetLineAlignment(v);
+    SolidBrush b(c); g.DrawString(s.c_str(), -1, &f, r, &sf, &b);
+}
+static void suitShape(Graphics& g, int s, float x, float y, float r, Color c) { // mittpunkt och halv storlek
+    GraphicsPath p(FillModeWinding);
+    auto drop = [&](float k, float cy, float q) {
+        PointF a[] = { {x, cy + k*q}, {x - q*.35f, cy + k*q*.5f}, {x - q, cy + k*q*.2f}, {x - q, cy - k*q*.35f},
+            {x - q, cy - k*q*1.0f}, {x - q*.2f, cy - k*q*1.05f}, {x, cy - k*q*.42f},
+            {x + q*.2f, cy - k*q*1.05f}, {x + q, cy - k*q*1.0f}, {x + q, cy - k*q*.35f},
+            {x + q, cy + k*q*.2f}, {x + q*.35f, cy + k*q*.5f}, {x, cy + k*q} };
+        p.StartFigure(); p.AddBeziers(a, 13); p.CloseFigure();
+    };
+    auto stem = [&] { PointF t[] = { {x, y + r*.1f}, {x + r*.38f, y + r}, {x - r*.38f, y + r} }; p.StartFigure(); p.AddPolygon(t, 3); };
+    if (s == 1) drop(1, y, r);
+    else if (s == 0) { drop(-1, y - r * .1f, r * .88f); stem(); }
+    else if (s == 2) { float q = r * .47f;
+        p.AddEllipse(x - q, y - r, 2*q, 2*q); p.AddEllipse(x - r, y - r*.2f, 2*q, 2*q); p.AddEllipse(x + r - 2*q, y - r*.2f, 2*q, 2*q);
+        p.AddEllipse(x - q*.5f, y - q*.5f, q, q); stem(); }
+    else { PointF d[] = { {x, y - r}, {x + r*.74f, y}, {x, y + r}, {x - r*.74f, y} }; p.AddPolygon(d, 4); }
+    SolidBrush b(c); g.FillPath(&b, &p);
+}
+static void quality(Graphics& g) { g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetPixelOffsetMode(PixelOffsetModeHalf); g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit); }
+static Bitmap* newCard() { return new Bitmap((int)cw, (int)ch, PixelFormat32bppPARGB); }
+// Vävmönster: omväxlande vågräta och lodräta trådar
+static void weave(Graphics& g, RectF r, float q, Color a, Color b) {
+    SolidBrush x(a), y(b); int nx = (int)std::ceil(r.Width / q), ny = (int)std::ceil(r.Height / q);
+    for (int j = 0; j < ny; j++) for (int i = 0; i < nx; i++) {
+        float px = r.X + i * q, py = r.Y + j * q; bool h = (i + j) & 1;
+        for (int k = 0; k < 3; k++) { float o = q * (.12f + k * .29f);
+            if (h) g.FillRectangle(&x, px, py + o, q, q * .18f); else g.FillRectangle(&y, px + o, py, q * .18f, q); }
+    }
+}
+static void freeCards() { for (auto& a : face) for (auto& b : a) { delete b; b = nullptr; } delete backB; backB = nullptr; }
+static void makeCards() {
+    freeCards(); float w = (float)(int)cw, h = (float)(int)ch, rad = w * .13f, lw = std::max(1.f, w * .012f);
+    RectF full(lw / 2, lw / 2, w - lw, h - lw);
+    for (int s = 0; s < 4; s++) for (int r = 0; r < 13; r++) {
+        Bitmap* b = face[s][r] = newCard(); Graphics g(b); quality(g);
+        fillRR(g, full, rad, CREAM); lineRR(g, full, rad, Color(110, 30, 33, 52), lw);
+        text(g, RANK[r], RectF(w * .08f, h * .015f, w * .6f, h * .225f), h * .205f, SUIT[s], FontStyleBold, StringAlignmentNear, StringAlignmentCenter, L"Georgia");
+        suitShape(g, s, w * .81f, h * .128f, w * .115f, SUIT[s]);
+        if (r >= 10) { // klädda kort: vävd ruta med bokstav
+            RectF p(w * .12f, h * .30f, w * .76f, h * .60f); GraphicsPath cp; roundRect(cp, p, rad * .7f);
+            SolidBrush pb(SUIT[s]); g.FillPath(&pb, &cp); g.SetClip(&cp);
+            weave(g, p, w * .127f, Color(34, 255, 255, 255), Color(20, 255, 255, 255)); g.ResetClip();
+            float m = w * .27f; g.TranslateTransform(w / 2, h * .60f); g.RotateTransform(45);
+            SolidBrush cb(CREAM); g.FillRectangle(&cb, -m * .84f, -m * .84f, m * 1.68f, m * 1.68f); Pen gp(GOLD, w * .02f); g.DrawRectangle(&gp, -m * .72f, -m * .72f, m * 1.44f, m * 1.44f); g.ResetTransform();
+            text(g, RANK[r], RectF(0, h * .45f, w, h * .30f), h * .2f, SUIT[s], FontStyleBold, StringAlignmentCenter, StringAlignmentCenter, L"Georgia");
+        } else suitShape(g, s, w * .5f, h * .60f, w * (r == 0 ? .32f : .23f), SUIT[s]);
+    }
+    backB = newCard(); Graphics g(backB); quality(g);
+    fillRR(g, full, rad, Color(255, 226, 205, 176)); lineRR(g, full, rad, Color(150, 30, 33, 52), lw);
+    float m = w * .055f; RectF in(m, m, w - 2 * m, h - 2 * m); GraphicsPath cp; roundRect(cp, in, rad * .75f);
+    SolidBrush pb(Color(255, 138, 48, 62)); g.FillPath(&pb, &cp); g.SetClip(&cp);
+    weave(g, in, in.Width / 7, Color(255, 201, 98, 84), Color(255, 100, 33, 54));
+}
+static void makeBg() {
+    delete bgB; delete frameB; bgB = new Bitmap(CW, CH, PixelFormat32bppPARGB); frameB = new Bitmap(CW, CH, PixelFormat32bppPARGB);
+    Graphics g(bgB); quality(g); g.Clear(INK);
+    // trådar från nedre högra hörnet
+    float R = std::sqrt((float)CW * CW + (float)CH * CH); Pen p(Color(20, 190, 198, 240), std::max(1.f, UI)); const int N = 9;
+    for (int i = 0; i <= N; i++) { float a = 3.14159f + i * 1.5708f / N; g.DrawLine(&p, (float)CW, (float)CH, CW + R * std::cos(a), CH + R * std::sin(a)); }
+    for (float q = .12f; q < 1; q += .11f) for (int i = 0; i < N; i++) {
+        float a = 3.14159f + i * 1.5708f / N, b = a + 1.5708f / N, c = (a + b) / 2, k = R * q * .93f;
+        g.DrawBezier(&p, CW + R*q*std::cos(a), CH + R*q*std::sin(a), CW + k*std::cos(c), CH + k*std::sin(c), CW + k*std::cos(c), CH + k*std::sin(c), CW + R*q*std::cos(b), CH + R*q*std::sin(b)); }
+    SolidBrush bb(Color(255, 21, 23, 38)); g.FillRectangle(&bb, 0.f, 0.f, (float)CW, barH);
+}
+
+// ---------- layout och animation ----------
+static void curPos(int id, float& x, float& y) {
+    ULONGLONG t = now(); if (t <= t0[id]) { x = fx[id]; y = fy[id]; return; }
+    float k = dur[id] ? (float)(t - t0[id]) / dur[id] : 1; if (k >= 1) { x = tx[id]; y = ty[id]; return; }
+    k = 1 - (1 - k) * (1 - k) * (1 - k); x = fx[id] + (tx[id] - fx[id]) * k; y = fy[id] + (ty[id] - fy[id]) * k;
+}
+static bool moving(int id) { return now() < t0[id] + dur[id]; }
+static void aim(int id, float x, float y, bool snap, int delay = 0) {
+    x = std::floor(x); y = std::floor(y);
+    if (!snap && x == tx[id] && y == ty[id]) return;
+    if (snap) { fx[id] = x; fy[id] = y; dur[id] = 0; t0[id] = 0; }
+    else { float a, b; curPos(id, a, b); fx[id] = a; fy[id] = b; dur[id] = 190; t0[id] = now() + delay; }
+    tx[id] = x; ty[id] = y;
+}
+static float colX(int c) { return left_ + c * (cw + gap); }
+static RectF stockRect() { return RectF(railX, top_, cw, ch); }
+static RectF doneRect(int i) { float w = (cw - gap) / 2, h = w * 1.25f; return RectF(railX + (i % 2) * (w + gap), top_ + ch * 1.5f + (i / 2) * (h + gap), w, h); }
+static void place(bool snap, bool deal = false) {
+    const State& s = G.cur; bool in[104] = {};
+    float avail = CH - top_ - gap - ch;
+    for (int c = 0; c < 10; c++) {
+        float tot = 0; for (int i = 0; i + 1 < s.n[c]; i++) tot += s.up[s.col[c][i]] ? .255f : .1f;
+        float k = tot * ch > avail ? avail / (tot * ch) : 1, y = top_;
+        for (int i = 0; i < s.n[c]; i++) { int id = s.col[c][i]; in[id] = true;
+            aim(id, colX(c), y, snap, deal && i == s.n[c] - 1 ? c * 35 : 0); y += (s.up[id] ? .255f : .1f) * ch * k; }
+    }
+    RectF q = stockRect(); for (int i = 0; i < s.stockN; i++) { int id = s.stock[i]; in[id] = true; aim(id, q.X, q.Y, true); }
+    RectF d = doneRect(std::max(0, s.done - 1));
+    for (int id = 0; id < 104; id++) if (!in[id]) aim(id, d.X, d.Y, snap, (12 - rankOf(id)) * 18);
+    dirty();
+}
+static void buildUi();
+static void layout() {
+    RECT r; GetClientRect(W, &r); CW = std::max(1, (int)r.right); CH = std::max(1, (int)r.bottom);
+    UI = GetDpiForWindow(W) / 96.f; barH = 48 * UI; top_ = barH + 16 * UI;
+    cw = CW / (11 + 12 * .12f + .25f); cw = std::floor(std::min(cw, (CH - top_) / (1.4f * 3.3f))); cw = std::max(cw, 24.f);
+    ch = std::floor(cw * 1.4f); gap = std::floor(cw * .12f);
+    float tot = 11 * cw + 10 * gap + cw * .25f; left_ = std::floor((CW - tot) / 2); railX = std::floor(colX(10) + cw * .25f);
+    makeBg(); makeCards(); buildUi(); place(true);
+}
+static wstring fmtTime(uint32_t ms) { wchar_t b[32]; uint32_t s = ms / 1000; if (s >= 3600) swprintf(b, 32, L"%u:%02u:%02u", s / 3600, s / 60 % 60, s % 60); else swprintf(b, 32, L"%u:%02u", s / 60, s % 60); return b; }
+
+static RectF panel() {
+    float w = 520, h = overlay == O_NEW ? 330 : overlay == O_WIN ? 270 : overlay == O_STATS ? 330 : 440;
+    float k = std::min(UI, std::min(CW / (w + 20), CH / (h + 20)));
+    w *= k; h *= k; return RectF(std::floor((CW - w) / 2), std::floor((CH - h) / 2), std::floor(w), std::floor(h));
+}
+static float pk() { return panel().Width / 520; }
+static void buildUi() {
+    bar.clear(); dlg.clear(); float x = 12 * UI;
+    float k = std::min(1.f, CW / (900 * UI));
+    auto add = [&](const wchar_t* t, float w, int c, bool on) { bar.push_back({ RectF(x, 8 * UI, w * UI * k, 32 * UI), t, c, on, false }); x += (w + 6) * UI * k; };
+    add(L"Nytt spel", 92, C_NEW, true); add(L"Börja om", 88, C_RESTART, G.cur.moves > 0 || !hist.empty());
+    add(L"Ångra", 72, C_UNDO, !hist.empty() && !(G.flags & 2)); add(L"Tips", 60, C_HINT, !(G.flags & 2)); add(L"Statistik", 86, C_STATS, true); add(L"Regler", 72, C_HELP, true);
+    if (!overlay) return;
+    RectF p = panel(); float u = pk(); auto d = [&](const wchar_t* t, float bx, float by, float w, int c, bool pr) { dlg.push_back({ RectF(p.X + bx * u, p.Y + by * u, w * u, 40 * u), t, c, true, pr }); };
+    if (overlay == O_NEW) { d(L"En färg", 32, 92, 150, C_S1, true); d(L"Två färger", 32, 144, 150, C_S2, true); d(L"Fyra färger", 32, 196, 150, C_S4, true); d(L"Avbryt", 368, 266, 120, C_CLOSE, false); }
+    else if (overlay == O_WIN) { d(L"Nytt spel", 32, 200, 150, C_NEW, true); d(L"Statistik", 194, 200, 120, C_STATS, false); }
+    else d(L"Stäng", 368, p.Height / u - 64, 120, C_CLOSE, false);
+}
+static void openOv(int o) { overlay = o; if (o) clockStop(); else clockRun(); hintEnd = 0; pressed = 0; buildUi(); dirty(); }
+static void say(const wstring& s) { toast = s; toastEnd = now() + 3200; dirty(); }
+
+// ---------- spelhändelser ----------
+static void startGame(uint32_t seed, int suits) {
+    G.seed = seed; newGame(G.start, seed, suits); G.cur = G.start; G.elapsedMs = 0; clockFrom = 0; G.flags = 0; hist.clear(); hintEnd = 0; hintList.clear(); toastEnd = 0;
+    overlay = O_NONE; RectF q = stockRect();
+    for (int id = 0; id < 104; id++) aim(id, q.X, q.Y, true);
+    place(false); for (int c = 0; c < 10; c++) for (int i = 0; i < G.cur.n[c]; i++) t0[G.cur.col[c][i]] = now() + (i * 10 + c) * 9;
+    buildUi(); save();
+}
+static void changed(const State& before, bool deal) {
+    hist.push_back(before); hintEnd = 0; hintList.clear(); toastEnd = 0;
+    if (!(G.flags & 1)) { G.flags |= 1; G.stats[sIdx()].played++; }
+    clockRun(); place(false, deal);
+    if (G.cur.done == 8) {
+        clockStop(); G.flags |= 2; Stats& t = G.stats[sIdx()]; t.won++; newBest = !t.bestMoves || (uint32_t)G.cur.moves < t.bestMoves;
+        if (newBest) t.bestMoves = G.cur.moves;
+        if (!t.bestMs || G.elapsedMs < t.bestMs) t.bestMs = std::max(1u, (unsigned)G.elapsedMs);
+        overlay = O_WIN;
+    } else if (!G.cur.stockN && !anyMove(G.cur)) say(L"Inga drag kvar. Ångra eller börja om.");
+    buildUi(); save();
+}
+static void deal() {
+    if (G.flags & 2) return; State b = G.cur;
+    if (doDeal(G.cur)) changed(b, true);
+    else say(G.cur.stockN ? L"Fyll alla tomma kolumner innan du delar ut." : L"Högen är slut.");
+}
+static void cancelDrag() {
+    if (!dragging) return; dragging = false;
+    for (int i = dIdx; i < G.cur.n[dCol]; i++) { int id = G.cur.col[dCol][i]; if (dragMoved) { fx[id] = mouse.x - dox; fy[id] = mouse.y - doy + (ty[id] - ty[G.cur.col[dCol][dIdx]]); t0[id] = now(); dur[id] = 190; } }
+    dirty();
+}
+static void hint() {
+    if (G.flags & 2) return;
+    if (hintList.empty()) { hintList = hints(G.cur); hintPos = 0; }
+    hintDeal = false;
+    if (!hintList.empty()) { hintNow = hintList[hintPos++ % hintList.size()]; hintEnd = now() + 2200; }
+    else if (G.cur.stockN && !hasEmpty(G.cur)) { hintDeal = true; hintEnd = now() + 2200; say(L"Inget bra drag syns. Dela ut nya kort."); }
+    else if (G.cur.stockN) say(L"Fyll den tomma kolumnen och dela ut nya kort.");
+    else say(anyMove(G.cur) ? L"Bara små omflyttningar kvar. Prova att ångra några drag." : L"Inga drag kvar. Ångra eller börja om.");
+    dirty();
+}
+static void command(int c) {
+    if (dragging) return;
+    switch (c) {
+    case C_NEW: openOv(O_NEW); break;
+    case C_STATS: openOv(O_STATS); break;
+    case C_HELP: openOv(O_HELP); break;
+    case C_CLOSE: openOv(O_NONE); break;
+    case C_S1: case C_S2: case C_S4: { LARGE_INTEGER q; QueryPerformanceCounter(&q); uint64_t x = q.QuadPart ^ ((uint64_t)now() << 20) ^ GetCurrentProcessId(); startGame(rnd(x), c == C_S1 ? 1 : c == C_S2 ? 2 : 4); break; }
+    case C_RESTART: if (!overlay && (G.cur.moves || !hist.empty())) startGame(G.seed, G.start.suits); break;
+    case C_UNDO: if (!overlay && !hist.empty() && !(G.flags & 2)) { int m = G.cur.moves; G.cur = hist.back(); hist.pop_back(); G.cur.moves = m + 1; hintEnd = 0; hintList.clear(); toastEnd = 0; place(false); buildUi(); save(); } break;
+    case C_HINT: if (!overlay) hint(); break;
+    case C_DEAL: if (!overlay) deal(); break;
+    }
+}
+static int hitBtn(POINT p) { for (auto& b : overlay ? dlg : bar) if (b.on && b.r.Contains((float)p.x, (float)p.y)) return b.cmd; return 0; }
+static bool hitCard(POINT p, int& c, int& i) {
+    for (c = 0; c < 10; c++) if (p.x >= colX(c) && p.x < colX(c) + cw)
+        for (i = G.cur.n[c] - 1; i >= 0; i--) { float y = ty[G.cur.col[c][i]]; if (p.y >= y && p.y < y + ch) return true; }
+    return false;
+}
+static void mouseDown(POINT p) {
+    mouse = p; if ((pressed = hitBtn(p))) { SetCapture(W); dirty(); return; }
+    if (overlay || (G.flags & 2)) return;
+    if (stockRect().Contains((float)p.x, (float)p.y)) { deal(); return; }
+    int c, i; if (hitCard(p, c, i) && canPick(G.cur, c, i)) {
+        dragging = true; dragMoved = false; dCol = c; dIdx = i; dStart = p; int id = G.cur.col[c][i]; dox = p.x - tx[id]; doy = p.y - ty[id];
+        hintEnd = 0; SetCapture(W); dirty(); }
+}
+static void mouseUp(POINT p) {
+    mouse = p;
+    if (pressed) { int c = pressed; pressed = 0; ReleaseCapture(); dirty(); if (hitBtn(p) == c) command(c); return; }
+    if (!dragging) return;
+    int best = -1;
+    if (dragMoved) { float bo = cw * .15f, x = p.x - dox;
+        for (int t = 0; t < 10; t++) { float o = cw - std::fabs(colX(t) - x); if (o > bo && canMove(G.cur, dCol, dIdx, t)) { bo = o; best = t; } }
+    } else { int bs = -1; for (int t = 0; t < 10; t++) if (canMove(G.cur, dCol, dIdx, t)) { // klick: välj bästa plats
+            int sc = !G.cur.n[t] ? (dIdx ? 1 : 0) : suitOf(G.cur, G.cur.col[t][G.cur.n[t] - 1]) == suitOf(G.cur, G.cur.col[dCol][dIdx]) ? 100 + G.cur.n[t] - runStart(G.cur, t) : 10;
+            if (sc > bs) { bs = sc; best = t; } }
+        if (best < 0) say(L"Kortet kan inte flyttas någonstans just nu."); }
+    cancelDrag(); ReleaseCapture();
+    if (best >= 0) { State b = G.cur; if (doMove(G.cur, dCol, dIdx, best)) changed(b, false); }
+}
+
+// ---------- ritning ----------
+static void drawCard(Graphics& g, int id, float x, float y) { Bitmap* b = G.cur.up[id] ? face[suitOf(G.cur, id)][rankOf(id)] : backB; g.DrawImage(b, (INT)std::lround(x), (INT)std::lround(y), (INT)cw, (INT)ch); }
+static void drawBtn(Graphics& g, const Btn& b, float px) {
+    bool h = hover == b.cmd && b.on, dn = pressed == b.cmd && h;
+    Color f = b.primary ? (dn ? Color(255, 205, 146, 44) : h ? Color(255, 243, 190, 96) : GOLD) : dn ? Color(255, 48, 53, 84) : h ? Color(255, 66, 72, 110) : Color(255, 45, 49, 76);
+    if (b.on) fillRR(g, b.r, px * .8f, f);
+    text(g, b.t, b.r, px, !b.on ? Color(255, 104, 108, 134) : b.primary ? INK : CREAM, FontStyleBold, StringAlignmentCenter);
+}
+static void drawOverlay(Graphics& g) {
+    SolidBrush sh(Color(150, 10, 11, 20)); g.FillRectangle(&sh, 0, 0, CW, CH);
+    RectF p = panel(); float u = pk(); fillRR(g, p, 20 * u, Color(255, 38, 42, 66));
+    auto T = [&](const wstring& s, float x, float y, float w, float h, float px, Color c, int st = 0, StringAlignment a = StringAlignmentNear, StringAlignment v = StringAlignmentCenter) { text(g, s, RectF(p.X + x * u, p.Y + y * u, w * u, h * u), px * u, c, st, a, v); };
+    if (overlay == O_NEW) {
+        T(L"Nytt spel", 32, 26, 456, 40, 27, CREAM, FontStyleBold);
+        const wchar_t* t[] = { L"Lugnast. Alla kort passar ihop.", L"Kräver planering.", L"Svårast. Få spel går hem." };
+        for (int i = 0; i < 3; i++) { int ns = i == 2 ? 4 : i + 1; for (int k = 0; k < ns; k++) { RectF c(p.X + (200 + k * 27) * u, p.Y + (92 + i * 52 + 7) * u, 24 * u, 26 * u); fillRR(g, c, 6 * u, CREAM); suitShape(g, k, c.X + c.Width / 2, c.Y + c.Height / 2, 8 * u, SUIT[k]); }
+            T(t[i], 200 + ns * 27 + 8, 92 + i * 52, 288 - ns * 27, 40, 14, MUTED); }
+    } else if (overlay == O_STATS) {
+        T(L"Statistik", 32, 26, 456, 40, 27, CREAM, FontStyleBold);
+        const wchar_t* hd[] = { L"Spelade", L"Vunna", L"Minst drag", L"Bästa tid" }; for (int i = 0; i < 4; i++) T(hd[i], 130 + i * 90, 80, 88, 26, 14, MUTED, 0, StringAlignmentFar);
+        const wchar_t* nm[] = { L"En färg", L"Två färger", L"Fyra färger" };
+        for (int r = 0; r < 3; r++) { Stats& s = G.stats[r]; float y = 112.f + r * 42; Pen l(Color(255, 62, 67, 100), u); g.DrawLine(&l, p.X + 32 * u, p.Y + y * u, p.X + 488 * u, p.Y + y * u);
+            wstring v[] = { std::to_wstring(s.played), std::to_wstring(s.won), s.won ? std::to_wstring(s.bestMoves) : L"–", s.won ? fmtTime(s.bestMs) : L"–" };
+            T(nm[r], 32, y, 110, 42, 16, CREAM, FontStyleBold); for (int i = 0; i < 4; i++) T(v[i], 130 + i * 90, y, 88, 42, 16, CREAM, 0, StringAlignmentFar); }
+    } else if (overlay == O_HELP) {
+        T(L"Regler", 32, 26, 456, 40, 27, CREAM, FontStyleBold);
+        T(L"Bygg åtta hela följder från kung ner till ess i samma färg. En färdig följd lämnar bordet av sig själv.\n\n"
+          L"Ett kort får läggas på ett kort som är ett steg högre, oavsett färg. Flera kort flyttas tillsammans bara om de ligger i följd i samma färg.\n\n"
+          L"I en tom kolumn får vad som helst läggas. Högen uppe till höger ger ett nytt kort i varje kolumn, men bara när ingen kolumn är tom.\n\n"
+          L"Dra kort med musen, eller klicka för att flytta dem till bästa plats.", 32, 78, 456, 222, 15, CREAM, 0, StringAlignmentNear, StringAlignmentNear);
+        T(L"Ctrl+Z  Ångra     T  Tips     D  Dela ut\nN  Nytt spel     F11  Helskärm", 32, 306, 456, 52, 14, GOLD);
+    } else {
+        T(L"Väven är klar!", 32, 28, 456, 44, 31, GOLD, FontStyleBold);
+        T(std::to_wstring(G.cur.moves) + L" drag på " + fmtTime(G.elapsedMs), 32, 86, 456, 34, 21, CREAM);
+        T(newBest ? L"Det är ditt lägsta antal drag på den här nivån." : L"Ditt rekord är " + std::to_wstring(G.stats[sIdx()].bestMoves) + L" drag.", 32, 124, 456, 30, 15, MUTED);
+    }
+    for (auto& b : dlg) drawBtn(g, b, 15 * u);
+}
+static void outline(Graphics& g, RectF r) { float w = std::max(2.f, cw * .045f); r.Inflate(w * .3f, w * .3f); lineRR(g, r, cw * .15f, GOLD, w); }
+static void paint(HDC dc) {
+    Graphics g(frameB); g.SetCompositingMode(CompositingModeSourceCopy); g.DrawImage(bgB, 0, 0, CW, CH); g.SetCompositingMode(CompositingModeSourceOver);
+    quality(g); g.SetInterpolationMode(InterpolationModeNearestNeighbor); g.SetPixelOffsetMode(PixelOffsetModeNone);
+    const State& s = G.cur; float lw = std::max(1.f, UI);
+    for (auto& b : bar) drawBtn(g, b, 14 * UI * std::min(1.f, CW / (900 * UI)));
+    float k = std::min(1.f, CW / (900 * UI));
+    text(g, std::to_wstring(s.moves) + L" drag    " + fmtTime(elapsed()), RectF(CW - 270 * UI * k, 8 * UI, 254 * UI * k, 32 * UI), 16 * UI * k, CREAM, FontStyleBold, StringAlignmentFar);
+    for (int c = 0; c < 10; c++) lineRR(g, RectF(colX(c), top_, cw, ch), cw * .13f, Color(70, 171, 176, 201), lw);
+    // hög
+    RectF q = stockRect(); lineRR(g, q, cw * .13f, Color(70, 171, 176, 201), lw); int deals = s.stockN / 10;
+    for (int i = 0; i < deals; i++) g.DrawImage(backB, (INT)q.X, (INT)(q.Y + (deals - 1 - i) * ch * .035f), (INT)cw, (INT)ch);
+    text(g, deals ? std::to_wstring(deals) + (deals == 1 ? L" giv kvar" : L" givar kvar") : L"Slut", RectF(q.X - gap, q.Y + ch * 1.17f, cw + 2 * gap, ch * .16f), cw * .15f, MUTED, 0, StringAlignmentCenter);
+    for (int i = 0; i < 8; i++) { RectF d = doneRect(i); if (i < s.done) { fillRR(g, d, d.Width * .2f, CREAM); suitShape(g, s.doneSuit[i], d.X + d.Width / 2, d.Y + d.Height / 2, d.Width * .3f, SUIT[s.doneSuit[i]]); } else lineRR(g, d, d.Width * .2f, Color(70, 171, 176, 201), lw); }
+    // kort: först stilla, sedan de i rörelse, sist de som dras
+    bool in[104] = {}; for (int i = 0; i < s.stockN; i++) in[s.stock[i]] = true;
+    auto held = [&](int c, int i) { return dragging && c == dCol && i >= dIdx; };
+    for (int pass = 0; pass < 2; pass++) for (int c = 0; c < 10; c++) for (int i = 0; i < s.n[c]; i++) { int id = s.col[c][i]; in[id] = true; if (held(c, i) || moving(id) != (pass == 1)) continue; float x, y; curPos(id, x, y); drawCard(g, id, x, y); }
+    for (int r = 12; r >= 0; r--) for (int id = r; id < 104; id += 13) if (!in[id] && moving(id)) { float x, y; curPos(id, x, y); drawCard(g, id, x, y); }
+    if (now() < hintEnd) { if (hintDeal) outline(g, q); else { const Move& m = hintNow; int a = s.col[m.from][m.idx], z = s.col[m.from][s.n[m.from] - 1];
+        outline(g, RectF(tx[a], ty[a], cw, ty[z] - ty[a] + ch)); outline(g, RectF(colX(m.to), s.n[m.to] ? ty[s.col[m.to][s.n[m.to] - 1]] : top_, cw, ch)); } }
+    if (dragging) { float dx = dragMoved ? mouse.x - dStart.x : 0, dy = dragMoved ? mouse.y - dStart.y : 0; for (int i = dIdx; i < s.n[dCol]; i++) { int id = s.col[dCol][i]; drawCard(g, id, tx[id] + dx, ty[id] + dy); } }
+    if (now() < toastEnd && !overlay) { float w = std::min(470 * UI, CW - 20.f), h = 42 * UI; RectF r((CW - w) / 2, CH - h - 18 * UI, w, h); fillRR(g, r, 14 * UI, Color(255, 21, 23, 38)); lineRR(g, r, 14 * UI, GOLD, lw); text(g, toast, r, 15 * UI, CREAM, 0, StringAlignmentCenter); }
+    if (overlay) drawOverlay(g);
+    Graphics o(dc); o.SetCompositingMode(CompositingModeSourceCopy); o.DrawImage(frameB, 0, 0, CW, CH);
+}
+static void fullscreen() {
+    static WINDOWPLACEMENT wp = { sizeof wp }; LONG st = GetWindowLongW(W, GWL_STYLE);
+    if (st & WS_OVERLAPPEDWINDOW) { MONITORINFO mi = { sizeof mi }; GetWindowPlacement(W, &wp); GetMonitorInfoW(MonitorFromWindow(W, MONITOR_DEFAULTTONEAREST), &mi);
+        SetWindowLongW(W, GWL_STYLE, st & ~WS_OVERLAPPEDWINDOW); SetWindowPos(W, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED);
+    } else { SetWindowLongW(W, GWL_STYLE, st | WS_OVERLAPPEDWINDOW); SetWindowPlacement(W, &wp); SetWindowPos(W, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED); }
+}
+static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    POINT p = { GET_X_LPARAM(l), GET_Y_LPARAM(l) };
+    switch (m) {
+    case WM_SIZE: if (W && w != SIZE_MINIMIZED) { cancelDrag(); layout(); } return 0;
+    case WM_DPICHANGED: { RECT* r = (RECT*)l; SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE); layout(); return 0; }
+    case WM_GETMINMAXINFO: { UINT d = W ? GetDpiForWindow(h) : 96; ((MINMAXINFO*)l)->ptMinTrackSize = { MulDiv(640, d, 96), MulDiv(440, d, 96) }; return 0; }
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); if (frameB) paint(dc); EndPaint(h, &ps); return 0; }
+    case WM_TIMER: { static ULONGLONG lastEnd; static uint32_t sec; bool a = false; for (int i = 0; i < 104 && !a; i++) a = moving(i);
+        static bool was; ULONGLONG e = std::max(hintEnd, toastEnd); bool exp = lastEnd && now() >= std::min(hintEnd > now() ? hintEnd : lastEnd, lastEnd); lastEnd = e > now() ? e : 0;
+        static bool hOn; bool hn = now() < hintEnd;
+        if (a || was || exp || hOn != hn || elapsed() / 1000 != sec) { sec = elapsed() / 1000; dirty(); } was = a; hOn = hn; return 0; }
+    case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: mouseDown(p); return 0;
+    case WM_LBUTTONUP: mouseUp(p); return 0;
+    case WM_CAPTURECHANGED: if ((HWND)l != h) { cancelDrag(); pressed = 0; dirty(); } return 0;
+    case WM_MOUSEMOVE: { mouse = p; if (dragging) { if (std::abs(p.x - dStart.x) + std::abs(p.y - dStart.y) > 5 * UI) dragMoved = true; if (dragMoved) dirty(); return 0; }
+        int b = hitBtn(p); if (b != hover) { hover = b; dirty(); } return 0; }
+    case WM_ACTIVATE: active = LOWORD(w) != WA_INACTIVE; if (active) clockRun(); else clockStop(); return 0;
+    case WM_KEYDOWN: { bool c = GetKeyState(VK_CONTROL) < 0;
+        if (w == VK_F11) fullscreen(); else if (w == VK_ESCAPE) { if (overlay) command(C_CLOSE); }
+        else if (c && w == 'Z') command(C_UNDO); else if (!c && w == 'T') command(C_HINT); else if (!c && w == 'D') command(C_DEAL);
+        else if ((w == 'N' && !c) || w == VK_F2) command(C_NEW); else if (w == VK_F1) command(C_HELP); return 0; }
+    case WM_ENDSESSION: if (w) save(); return 0;
+    case WM_DESTROY: save(); PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int show) {
+    GdiplusStartupInput si; ULONG_PTR tok; if (GdiplusStartup(&tok, &si, nullptr) != Ok) return 1;
+    bool had = load(); if (!had) { memset(&G, 0, sizeof G); G.magic = SAVE_MAGIC; newGame(G.start, 1, 1); G.cur = G.start; G.seed = 1; }
+    WNDCLASSEXW wc = {}; wc.cbSize = sizeof wc; wc.style = CS_DBLCLKS; wc.lpfnWndProc = proc; wc.hInstance = hi; wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.lpszClassName = L"Nattvav";
+    wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1)); wc.hIconSm = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0); RegisterClassExW(&wc);
+    RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0); float k = GetDpiForSystem() / 96.f; int aw = wa.right - wa.left, ah = wa.bottom - wa.top;
+    int w = std::min((int)(1180 * k), aw * 95 / 100), h = std::min((int)(800 * k), ah * 95 / 100);
+    HWND x = CreateWindowExW(0, wc.lpszClassName, L"Nattväv", WS_OVERLAPPEDWINDOW, wa.left + (aw - w) / 2, wa.top + (ah - h) / 2, w, h, nullptr, nullptr, hi, nullptr);
+    if (!x) return 1;
+    W = x; overlay = !had ? O_NEW : (G.flags & 2) ? O_WIN : O_NONE; layout(); ShowWindow(W, show); clockRun(); SetTimer(W, 1, 10, nullptr);
+    MSG msg; while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    freeCards(); delete bgB; delete frameB; GdiplusShutdown(tok); return 0;
+}
