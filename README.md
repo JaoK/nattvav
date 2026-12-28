@@ -17,8 +17,8 @@ Sparat spel, statistik och inställningar ligger i `%APPDATA%\Nattvav`.
 
 Alla är på från början och sparas tills de ändras.
 
-- **Highlight:** kolumnen under kortet lyser när man drar, gult om kortet får ligga där och annars grått.
-- **Automatiska tips:** visar ett tips när inget drag har gjorts på 30 sekunder.
+- **Highlight:** visar i gult var kortet landar när man drar det. Av, endast kort eller hela kolumnen.
+- **Automatiska tips:** visar ett tips när inget drag har gjorts på 10, 20 eller 30 sekunder. Kan stängas av.
 - **Varning före nya kort:** frågar först om det finns drag kvar eller tomma kolumner.
 
 | Tangent | Gör |
