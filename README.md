@@ -11,7 +11,15 @@ Till skillnad från de klassiska reglerna får nya kort delas ut även när en k
 Ladda ned `Nattvav.exe` och dubbelklicka. Ingen installation behövs (64-bitars Windows 10 eller 11).
 Filen är osignerad, så Windows kan varna: välj "Mer information" och sedan "Kör ändå".
 
-Sparat spel och statistik ligger i `%APPDATA%\Nattvav`.
+Sparat spel, statistik och inställningar ligger i `%APPDATA%\Nattvav`.
+
+## Inställningar
+
+Alla är på från början och sparas tills de ändras.
+
+- **Highlight:** kolumnen under kortet lyser när man drar, gult om kortet får ligga där och annars grått.
+- **Automatiska tips:** visar ett tips när inget drag har gjorts på 30 sekunder.
+- **Varning före nya kort:** frågar först om det finns drag kvar eller tomma kolumner.
 
 | Tangent | Gör |
 | --- | --- |

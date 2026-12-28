@@ -9,10 +9,10 @@
 #include <cstdio>
 #include "engine.h"
 using namespace Gdiplus;
-using std::wstring; using std::vector;
+using std::string; using std::wstring; using std::vector;
 
-enum { C_NEW = 1, C_RESTART, C_UNDO, C_HINT, C_STATS, C_HELP, C_CLOSE, C_DEAL, C_S1, C_S2, C_S4 };
-enum { O_NONE, O_NEW, O_STATS, O_HELP, O_WIN };
+enum { C_NEW = 1, C_RESTART, C_UNDO, C_HINT, C_STATS, C_HELP, C_CLOSE, C_DEAL, C_S1, C_S2, C_S4, C_SET, C_DEALYES, C_T0, C_T1, C_T2 };
+enum { O_NONE, O_NEW, O_STATS, O_HELP, O_WIN, O_SET, O_DEAL };
 struct Btn { RectF r; wstring t; int cmd; bool on, primary; };
 
 static HWND W; static int CW = 1, CH = 1; static float UI = 1; // UI = skala för text och knappar
@@ -32,6 +32,13 @@ static const Color INK(255, 30, 33, 52), CREAM(255, 247, 241, 227), GOLD(255, 23
 static const Color SUIT[4] = { Color(255, 36, 42, 78), Color(255, 196, 44, 58), Color(255, 22, 116, 92), Color(255, 199, 98, 14) };
 static const wchar_t* RANK[13] = { L"E", L"2", L"3", L"4", L"5", L"6", L"7", L"8", L"9", L"10", L"Kn", L"D", L"K" };
 
+// Inställningar, sparas i en egen fil och gäller tills de ändras
+enum { S_HIGHLIGHT, S_AUTOTIP, S_WARN };
+static bool opt[3] = { true, true, true };
+static const char* OPTKEY[3] = { "highlight", "autotips", "varning" };
+static ULONGLONG idleFrom; // senaste drag, för automatiska tips
+static bool warnMoves, warnEmpty;
+
 static ULONGLONG now() { return GetTickCount64(); }
 static void dirty() { InvalidateRect(W, nullptr, FALSE); }
 static uint32_t elapsed() { return G.elapsedMs + (clockFrom ? (uint32_t)(now() - clockFrom) : 0); }
@@ -40,10 +47,10 @@ static void clockRun() { if (!clockFrom && active && overlay == O_NONE && (G.fla
 static int sIdx() { return G.cur.suits == 4 ? 2 : G.cur.suits - 1; }
 
 // ---------- sparfil ----------
-static wstring savePath(bool make) {
+static wstring savePath(bool make, const wchar_t* file = L"spel.dat") {
     wchar_t p[MAX_PATH]; if (FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, p))) return L"";
     wstring d = wstring(p) + L"\\Nattvav"; if (make) CreateDirectoryW(d.c_str(), nullptr);
-    return d + L"\\spel.dat";
+    return d + L"\\" + file;
 }
 static void save() {
     wstring p = savePath(true); if (p.empty()) return;
@@ -59,6 +66,20 @@ static bool load() {
     SaveData d; DWORD r = 0; BOOL ok = ReadFile(h, &d, sizeof d, &r, nullptr); CloseHandle(h);
     if (!ok || r != sizeof d || d.magic != SAVE_MAGIC || !valid(d.cur) || !valid(d.start) || d.cur.suits != d.start.suits) return false;
     G = d; return true;
+}
+
+static void saveOpts() {
+    string t; for (int i = 0; i < 3; i++) t += string(OPTKEY[i]) + (opt[i] ? "=1\r\n" : "=0\r\n");
+    HANDLE h = CreateFileW(savePath(true, L"installningar.txt").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr); DWORD w;
+    if (h == INVALID_HANDLE_VALUE) return;
+    WriteFile(h, t.data(), (DWORD)t.size(), &w, nullptr); CloseHandle(h);
+}
+static void loadOpts() {
+    HANDLE h = CreateFileW(savePath(false, L"installningar.txt").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    char b[256]; DWORD n = 0; if (!ReadFile(h, b, sizeof b, &n, nullptr)) n = 0;
+    CloseHandle(h); string t(b, n);
+    for (int i = 0; i < 3; i++) if (t.find(string(OPTKEY[i]) + "=0") != string::npos) opt[i] = false;
 }
 
 // ---------- grafik ----------
@@ -185,35 +206,37 @@ static void layout() {
 static wstring fmtTime(uint32_t ms) { wchar_t b[32]; uint32_t s = ms / 1000; if (s >= 3600) swprintf(b, 32, L"%u:%02u:%02u", s / 3600, s / 60 % 60, s % 60); else swprintf(b, 32, L"%u:%02u", s / 60, s % 60); return b; }
 
 static RectF panel() {
-    float w = 520, h = overlay == O_NEW ? 330 : overlay == O_WIN ? 270 : overlay == O_STATS ? 330 : 440;
+    float w = 520, h = overlay == O_NEW ? 330 : overlay == O_WIN ? 270 : overlay == O_STATS ? 330 : overlay == O_DEAL ? 270 : overlay == O_SET ? 430 : 440;
     float k = std::min(UI * 1.45f, std::min(CW / (w + 20), CH / (h + 20)));
     w *= k; h *= k; return RectF(std::floor((CW - w) / 2), std::floor((CH - h) / 2), std::floor(w), std::floor(h));
 }
 static float pk() { return panel().Width / 520; }
 static void buildUi() {
     bar.clear(); dlg.clear(); float x = 12 * UI;
-    float k = std::min(1.f, CW / (900 * UI));
+    float k = std::min(1.f, CW / (1080 * UI));
     auto add = [&](const wchar_t* t, float w, int c, bool on) { bar.push_back({ RectF(x, 8 * UI, w * UI * k, 56 * UI), t, c, on, false }); x += (w + 14) * UI * k; };
-    add(L"Nytt spel", 160, C_NEW, true); add(L"Ångra", 130, C_UNDO, !hist.empty() && !(G.flags & 2)); add(L"Tips", 110, C_HINT, !(G.flags & 2)); add(L"Hjälp", 120, C_HELP, true);
+    add(L"Nytt spel", 160, C_NEW, true); add(L"Ångra", 130, C_UNDO, !hist.empty() && !(G.flags & 2)); add(L"Tips", 110, C_HINT, !(G.flags & 2)); add(L"Hjälp", 120, C_HELP, true); add(L"Inställningar", 200, C_SET, true);
     if (!overlay) return;
     RectF p = panel(); float u = pk(); auto d = [&](const wchar_t* t, float bx, float by, float w, int c, bool pr) { dlg.push_back({ RectF(p.X + bx * u, p.Y + by * u, w * u, 40 * u), t, c, true, pr }); };
     if (overlay == O_NEW) { d(L"En färg", 32, 92, 150, C_S1, true); d(L"Två färger", 32, 144, 150, C_S2, true); d(L"Fyra färger", 32, 196, 150, C_S4, true); d(L"Avbryt", 368, 266, 120, C_CLOSE, false); if (G.cur.moves) d(L"Börja om samma spel", 32, 266, 200, C_RESTART, false); }
     else if (overlay == O_WIN) { d(L"Nytt spel", 32, 200, 150, C_NEW, true); d(L"Statistik", 194, 200, 120, C_STATS, false); }
-    else { d(L"Stäng", 368, p.Height / u - 64, 120, C_CLOSE, true); if (overlay == O_HELP) d(L"Statistik", 32, p.Height / u - 64, 120, C_STATS, false); }
+    else if (overlay == O_DEAL) { d(L"Nej, vänta", 32, 200, 170, C_CLOSE, true); d(L"Ja, ta nya kort", 288, 200, 200, C_DEALYES, false); }
+    else { if (overlay == O_SET) for (int i = 0; i < 3; i++) d(opt[i] ? L"På" : L"Av", 392, 92 + i * 88, 96, C_T0 + i, opt[i]);
+        d(L"Stäng", 368, p.Height / u - 64, 120, C_CLOSE, true); if (overlay == O_HELP) d(L"Statistik", 32, p.Height / u - 64, 120, C_STATS, false); }
 }
-static void openOv(int o) { overlay = o; if (o) clockStop(); else clockRun(); hintEnd = 0; pressed = 0; buildUi(); dirty(); }
+static void openOv(int o) { overlay = o; idleFrom = now(); if (o) clockStop(); else clockRun(); hintEnd = 0; pressed = 0; buildUi(); dirty(); }
 static void say(const wstring& s) { toast = s; toastEnd = now() + 7000; dirty(); }
 
 // ---------- spelhändelser ----------
 static void startGame(uint32_t seed, int suits) {
-    G.seed = seed; newGame(G.start, seed, suits); G.cur = G.start; G.elapsedMs = 0; clockFrom = 0; G.flags = 0; hist.clear(); hintEnd = 0; hintList.clear(); toastEnd = 0;
+    idleFrom = now(); G.seed = seed; newGame(G.start, seed, suits); G.cur = G.start; G.elapsedMs = 0; clockFrom = 0; G.flags = 0; hist.clear(); hintEnd = 0; hintList.clear(); toastEnd = 0;
     overlay = O_NONE; RectF q = stockRect();
     for (int id = 0; id < 104; id++) aim(id, q.X, q.Y, true);
     place(false); for (int c = 0; c < 10; c++) for (int i = 0; i < G.cur.n[c]; i++) t0[G.cur.col[c][i]] = now() + (i * 10 + c) * 9;
     buildUi(); save();
 }
 static void changed(const State& before, bool deal) {
-    hist.push_back(before); hintEnd = 0; hintList.clear(); toastEnd = 0;
+    hist.push_back(before); idleFrom = now(); hintEnd = 0; hintList.clear(); toastEnd = 0;
     if (!(G.flags & 1)) { G.flags |= 1; G.stats[sIdx()].played++; }
     clockRun(); place(false, deal);
     if (G.cur.done == 8) {
@@ -224,18 +247,24 @@ static void changed(const State& before, bool deal) {
     } else if (!G.cur.stockN && !anyMove(G.cur)) say(L"Inga drag kvar. Ångra eller börja om.");
     buildUi(); save();
 }
-static void deal() {
-    if (G.flags & 2) return; State b = G.cur;
+static void deal(bool sure = false) {
+    if (G.flags & 2) return;
+    if (opt[S_WARN] && !sure && G.cur.stockN) { // samma bedömning av möjliga drag som Tips
+        warnMoves = !hints(G.cur).empty(); warnEmpty = false; for (int c = 0; c < 10; c++) if (!G.cur.n[c]) warnEmpty = true;
+        if (warnMoves || warnEmpty) { openOv(O_DEAL); return; }
+    }
+    State b = G.cur;
     if (doDeal(G.cur)) changed(b, true);
     else say(L"Högen är slut.");
 }
 static void cancelDrag() {
-    if (!dragging) return; dragging = false;
+    if (!dragging) return; dragging = false; idleFrom = now();
     for (int i = dIdx; i < G.cur.n[dCol]; i++) { int id = G.cur.col[dCol][i]; if (dragMoved) { fx[id] = mouse.x - dox; fy[id] = mouse.y - doy + (ty[id] - ty[G.cur.col[dCol][dIdx]]); t0[id] = now(); dur[id] = 190; } }
     dirty();
 }
 static void hint() {
     if (G.flags & 2) return;
+    idleFrom = now();
     if (hintList.empty()) { hintList = hints(G.cur); hintPos = 0; }
     hintDeal = false;
     if (!hintList.empty()) { hintNow = hintList[hintPos++ % hintList.size()]; hintEnd = now() + 7000; }
@@ -250,9 +279,12 @@ static void command(int c) {
     case C_STATS: openOv(O_STATS); break;
     case C_HELP: openOv(O_HELP); break;
     case C_CLOSE: openOv(O_NONE); break;
+    case C_SET: openOv(O_SET); break;
+    case C_DEALYES: openOv(O_NONE); deal(true); break;
+    case C_T0: case C_T1: case C_T2: opt[c - C_T0] = !opt[c - C_T0]; saveOpts(); buildUi(); dirty(); break;
     case C_S1: case C_S2: case C_S4: { LARGE_INTEGER q; QueryPerformanceCounter(&q); uint64_t x = q.QuadPart ^ ((uint64_t)now() << 20) ^ GetCurrentProcessId(); startGame(rnd(x), c == C_S1 ? 1 : c == C_S2 ? 2 : 4); break; }
     case C_RESTART: if (G.cur.moves || !hist.empty()) startGame(G.seed, G.start.suits); break;
-    case C_UNDO: if (!overlay && !hist.empty() && !(G.flags & 2)) { int m = G.cur.moves; G.cur = hist.back(); hist.pop_back(); G.cur.moves = m + 1; hintEnd = 0; hintList.clear(); toastEnd = 0; place(false); buildUi(); save(); } break;
+    case C_UNDO: if (!overlay && !hist.empty() && !(G.flags & 2)) { int m = G.cur.moves; G.cur = hist.back(); hist.pop_back(); G.cur.moves = m + 1; idleFrom = now(); hintEnd = 0; hintList.clear(); toastEnd = 0; place(false); buildUi(); save(); } break;
     case C_HINT: if (!overlay) hint(); break;
     case C_DEAL: if (!overlay) deal(); break;
     }
@@ -273,16 +305,18 @@ static void mouseDown(POINT p) {
         dragging = true; dragMoved = false; dCol = c; dIdx = i; dStart = p; int id = G.cur.col[c][i]; dox = p.x - tx[id]; doy = p.y - ty[id];
         hintEnd = 0; SetCapture(W); dirty(); }
 }
-// Kolumnen som de dragna korten tydligt ligger på, om de får ligga där. Annars -1, och då åker de tillbaka.
-static int dropTarget() {
+// Kolumnen som de dragna korten tydligt ligger på, annars -1.
+static int overColumn() {
     if (!dragging || !dragMoved) return -1;
     float x = mouse.x - dox, y = mouse.y - doy;
     for (int t = 0; t < 10; t++) if (std::fabs(colX(t) - x) <= cw * .4f) {
         float last = G.cur.n[t] ? ty[G.cur.col[t][G.cur.n[t] - 1]] : top_;
-        return y > top_ - ch * .6f && y < last + ch * .9f && canMove(G.cur, dCol, dIdx, t) ? t : -1;
+        return y > top_ - ch * .6f && y < last + ch * .9f ? t : -1;
     }
     return -1;
 }
+// Kolumnen där korten landar om de släpps nu. -1 betyder att de åker tillbaka.
+static int dropTarget() { int t = overColumn(); return t >= 0 && canMove(G.cur, dCol, dIdx, t) ? t : -1; }
 static void mouseUp(POINT p) {
     mouse = p;
     if (pressed) { int c = pressed; pressed = 0; ReleaseCapture(); dirty(); if (hitBtn(p) == c) command(c); return; }
@@ -317,11 +351,21 @@ static void drawOverlay(Graphics& g) {
             T(nm[r], 32, y, 110, 42, 16, CREAM, FontStyleBold); for (int i = 0; i < 4; i++) T(v[i], 130 + i * 90, y, 88, 42, 16, CREAM, 0, StringAlignmentFar); }
     } else if (overlay == O_HELP) {
         T(L"Hjälp", 32, 26, 456, 40, 27, CREAM, FontStyleBold);
-        T(L"Dra ett kort med musen och släpp det på ett kort som är ett steg högre. En gul ram visar när det går. Annars åker kortet tillbaka.\n"
+        T(L"Dra ett kort med musen och släpp det på ett kort som är ett steg högre. Får det inte ligga där åker det tillbaka.\n"
           L"Lägg korten i ordning från kung (K) ner till ess (E). En hel rad i samma färg försvinner. Få bort åtta rader så vinner du.\n"
           L"Kommer du inte vidare? Klicka på Tips. Blev det fel? Klicka på Ångra.\n"
           L"Finns inga drag kvar klickar du på högen Nya kort uppe till höger.\n"
           L"Spelet sparas av sig självt när du stänger det.", 32, 74, 456, 290, 17, CREAM, 0, StringAlignmentNear, StringAlignmentNear);
+    } else if (overlay == O_SET) {
+        T(L"Inställningar", 32, 26, 456, 40, 27, CREAM, FontStyleBold);
+        const wchar_t* n[] = { L"Highlight", L"Automatiska tips", L"Varning före nya kort" };
+        const wchar_t* e[] = { L"Kolumnen under kortet lyser när du drar. Gul betyder att kortet får ligga där.",
+            L"Visar ett tips när inget drag har gjorts på 30 sekunder.", L"Frågar först om det finns drag kvar eller tomma kolumner." };
+        for (int i = 0; i < 3; i++) { float y = 80.f + i * 88; T(n[i], 32, y, 340, 26, 18, CREAM, FontStyleBold); T(e[i], 32, y + 27, 340, 44, 14.5f, CREAM, 0, StringAlignmentNear, StringAlignmentNear); }
+    } else if (overlay == O_DEAL) {
+        T(warnMoves ? L"Det finns drag kvar" : L"Det finns en tom kolumn", 32, 28, 456, 44, 27, GOLD, FontStyleBold);
+        T(warnMoves ? (warnEmpty ? L"Du kan fortfarande flytta kort, och det finns en tom kolumn. Vill du ta nya kort ändå?" : L"Du kan fortfarande flytta kort. Vill du ta nya kort ändå?")
+            : L"Du kan flytta ett kort dit först. Vill du ta nya kort ändå?", 32, 84, 456, 90, 19, CREAM, 0, StringAlignmentNear, StringAlignmentNear);
     } else {
         T(L"Grattis, du vann!", 32, 28, 456, 44, 31, GOLD, FontStyleBold);
         T(std::to_wstring(G.cur.moves) + L" drag på " + fmtTime(G.elapsedMs), 32, 86, 456, 34, 21, CREAM);
@@ -334,10 +378,15 @@ static void paint(HDC dc) {
     Graphics g(frameB); g.SetCompositingMode(CompositingModeSourceCopy); g.DrawImage(bgB, 0, 0, CW, CH); g.SetCompositingMode(CompositingModeSourceOver);
     quality(g); g.SetInterpolationMode(InterpolationModeNearestNeighbor); g.SetPixelOffsetMode(PixelOffsetModeNone);
     const State& s = G.cur; float lw = std::max(1.f, UI);
-    for (auto& b : bar) drawBtn(g, b, 25 * UI * std::min(1.f, CW / (900 * UI)));
-    float k = std::min(1.f, CW / (900 * UI));
+    for (auto& b : bar) drawBtn(g, b, 25 * UI * std::min(1.f, CW / (1080 * UI)));
+    float k = std::min(1.f, CW / (1080 * UI));
     text(g, std::to_wstring(s.moves) + L" drag", RectF(CW - 270 * UI * k, 8 * UI, 250 * UI * k, 56 * UI), 25 * UI * k, CREAM, FontStyleBold, StringAlignmentFar);
     for (int c = 0; c < 10; c++) lineRR(g, RectF(colX(c), top_, cw, ch), cw * .13f, Color(70, 171, 176, 201), lw);
+    // highlight: hela kolumnen under det dragna kortet, gul om det får ligga där och annars grå
+    int over = opt[S_HIGHLIGHT] ? overColumn() : -1; if (over == dCol) over = -1;
+    bool ok = over >= 0 && canMove(s, dCol, dIdx, over);
+    if (over >= 0) { RectF z(colX(over) - gap * .5f, top_ - gap * .5f, cw + gap, CH - top_ - gap * .2f);
+        fillRR(g, z, cw * .16f, ok ? Color(120, 232, 171, 66) : Color(60, 171, 176, 201)); lineRR(g, z, cw * .16f, ok ? GOLD : Color(255, 140, 145, 172), std::max(2.f, cw * (ok ? .04f : .02f))); }
     // hög
     RectF q = stockRect(); lineRR(g, q, cw * .13f, Color(70, 171, 176, 201), lw); int deals = s.stockN / 10;
     for (int i = 0; i < deals; i++) g.DrawImage(backB, (INT)q.X, (INT)(q.Y + (deals - 1 - i) * ch * .035f), (INT)cw, (INT)ch);
@@ -350,7 +399,7 @@ static void paint(HDC dc) {
     for (int r = 12; r >= 0; r--) for (int id = r; id < 104; id += 13) if (!in[id] && moving(id)) { float x, y; curPos(id, x, y); drawCard(g, id, x, y); }
     if (now() < hintEnd) { if (hintDeal) outline(g, q); else { const Move& m = hintNow; int a = s.col[m.from][m.idx], z = s.col[m.from][s.n[m.from] - 1];
         outline(g, RectF(tx[a], ty[a], cw, ty[z] - ty[a] + ch)); outline(g, RectF(colX(m.to), s.n[m.to] ? ty[s.col[m.to][s.n[m.to] - 1]] : top_, cw, ch)); } }
-    int over = dropTarget(); if (over >= 0) outline(g, RectF(colX(over), s.n[over] ? ty[s.col[over][s.n[over] - 1]] : top_, cw, ch));
+    if (ok) outline(g, RectF(colX(over), s.n[over] ? ty[s.col[over][s.n[over] - 1]] : top_, cw, ch));
     if (dragging) { float dx = dragMoved ? mouse.x - dStart.x : 0, dy = dragMoved ? mouse.y - dStart.y : 0; for (int i = dIdx; i < s.n[dCol]; i++) { int id = s.col[dCol][i]; drawCard(g, id, tx[id] + dx, ty[id] + dy); } }
     if (now() < toastEnd && !overlay) { float w = std::min(900 * UI, CW - 20.f), h = 66 * UI; RectF r((CW - w) / 2, CH - h - 18 * UI, w, h); fillRR(g, r, 14 * UI, Color(255, 21, 23, 38)); lineRR(g, r, 14 * UI, GOLD, lw); text(g, toast, r, std::min(25 * UI, w * .029f), CREAM, 0, StringAlignmentCenter); }
     if (overlay) drawOverlay(g);
@@ -370,7 +419,9 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_GETMINMAXINFO: { UINT d = W ? GetDpiForWindow(h) : 96; ((MINMAXINFO*)l)->ptMinTrackSize = { MulDiv(640, d, 96), MulDiv(440, d, 96) }; return 0; }
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); if (frameB) paint(dc); EndPaint(h, &ps); return 0; }
-    case WM_TIMER: { static ULONGLONG lastEnd; static uint32_t sec; bool a = false; for (int i = 0; i < 104 && !a; i++) a = moving(i);
+    case WM_TIMER: {
+        if (opt[S_AUTOTIP] && active && !overlay && !dragging && !(G.flags & 2) && now() - idleFrom >= 30000) {
+            hintList.clear(); hint(); if (!hintList.empty()) say(L"Tips: flytta kortet mellan de gula ramarna."); } static ULONGLONG lastEnd; static uint32_t sec; bool a = false; for (int i = 0; i < 104 && !a; i++) a = moving(i);
         static bool was; ULONGLONG e = std::max(hintEnd, toastEnd); bool exp = lastEnd && now() >= std::min(hintEnd > now() ? hintEnd : lastEnd, lastEnd); lastEnd = e > now() ? e : 0;
         static bool hOn; bool hn = now() < hintEnd;
         if (a || was || exp || hOn != hn || elapsed() / 1000 != sec) { sec = elapsed() / 1000; dirty(); } was = a; hOn = hn; return 0; }
@@ -382,7 +433,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_CAPTURECHANGED: if ((HWND)l != h) { cancelDrag(); pressed = 0; dirty(); } return 0;
     case WM_MOUSEMOVE: { mouse = p; if (dragging) { if (std::abs(p.x - dStart.x) + std::abs(p.y - dStart.y) > 4 * UI) dragMoved = true; if (dragMoved) dirty(); return 0; }
         int b = hitBtn(p); if (b != hover) { hover = b; dirty(); } return 0; }
-    case WM_ACTIVATE: active = LOWORD(w) != WA_INACTIVE; if (active) clockRun(); else clockStop(); return 0;
+    case WM_ACTIVATE: active = LOWORD(w) != WA_INACTIVE; idleFrom = now(); if (active) clockRun(); else clockStop(); return 0;
     case WM_KEYDOWN: { bool c = GetKeyState(VK_CONTROL) < 0;
         if (w == VK_F11) fullscreen(); else if (w == VK_ESCAPE) { if (overlay) command(C_CLOSE); }
         else if (c && w == 'Z') command(C_UNDO); else if (!c && w == 'T') command(C_HINT); else if (!c && w == 'D') command(C_DEAL);
@@ -394,7 +445,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     GdiplusStartupInput si; ULONG_PTR tok; if (GdiplusStartup(&tok, &si, nullptr) != Ok) return 1;
-    bool had = load(); if (!had) { memset(&G, 0, sizeof G); G.magic = SAVE_MAGIC; newGame(G.start, 1, 1); G.cur = G.start; G.seed = 1; }
+    loadOpts(); bool had = load(); if (!had) { memset(&G, 0, sizeof G); G.magic = SAVE_MAGIC; newGame(G.start, 1, 1); G.cur = G.start; G.seed = 1; }
     WNDCLASSEXW wc = {}; wc.cbSize = sizeof wc; wc.style = CS_DBLCLKS; wc.lpfnWndProc = proc; wc.hInstance = hi; wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.lpszClassName = L"Nattvav";
     wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1)); wc.hIconSm = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0); RegisterClassExW(&wc);
     RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0); float k = GetDpiForSystem() / 96.f; int aw = wa.right - wa.left, ah = wa.bottom - wa.top;
